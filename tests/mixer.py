@@ -336,7 +336,13 @@ def main():
         )
         await_result(lambda: find(read_status(env), "input", "sound_microphone"), "virtual microphone")
         command("pactl", "set-default-source", "sound_microphone", env=env)
-        state = read_status(env)
+        def defaults():
+            state = read_status(env)
+            if state["default_output"] == "sound_speakers" and state["default_input"] == "sound_microphone":
+                return state
+            return None
+
+        state = await_result(defaults, "the initial default devices")
         assert state["schema_version"] == 1
         assert state["default_output"] == "sound_speakers", state
         assert state["default_input"] == "sound_microphone", state
