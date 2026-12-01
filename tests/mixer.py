@@ -121,7 +121,7 @@ def make_tone(path):
     with wave.open(str(path), "wb") as file:
         file.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
         tone = [int(12000 * math.sin(2 * math.pi * 440 * i / 16000)) for i in range(16000)]
-        file.writeframes(struct.pack("<16000h", *tone) * 25)
+        file.writeframes(struct.pack("<16000h", *tone) * 60)
 
 
 def read_status(env):
@@ -189,7 +189,7 @@ def rms(file):
     return math.sqrt(sum(x * x for x in frames) / len(frames))
 
 
-def eq_test(env, root, speakers_module, playback_id):
+def eq_test(env, root, speakers_module, playback_id, tone):
     assert command(BINARY, "eq", "presets", env=env).stdout.splitlines() == ["Flat", "Bass", "Warm", "Voice", "Bright"]
     command(BINARY, "output", "sound_speakers", "volume", 100, env=env)
     command(BINARY, "playback", playback_id, "volume", 100, env=env)
@@ -234,24 +234,34 @@ def eq_test(env, root, speakers_module, playback_id):
             'audio.channels = 1 audio.position = [ MONO ] '
             'adapter.auto-port-config = { mode = dsp monitor = true position = preserve } }', env=env)
     await_result(lambda: find(read_status(env), "input", "sound_mono"), "mono input")
-    command("pw-link", "sound_speakers:monitor_FL", "sound_mono:input_MONO", env=env)
-    capture = root / "input.raw"
-    with capture.open("wb") as samples, process(
-        ["parec", "--device=sound_mono", "--raw", "--format=s16le", "--rate=48000", "--channels=1",
-         "--latency-msec=25", "--stream-name=EQ test"], env, root / "input-tap.log", stdout=samples,
+    with process(
+        ["pw-cat", "--playback", "--target", "0", "--latency", "20ms",
+         "--properties", '{"node.name":"sound-mic-tone"}', str(tone)],
+        env, root / "input-tone.log",
     ):
-        flat = rms(capture)
+        await_result(lambda: "sound-mic-tone:output_MONO" in command("pw-link", "-o", env=env).stdout,
+                     "microphone tone port")
+        command("pw-link", "sound-mic-tone:output_MONO", "sound_mono:input_MONO", env=env)
+
+        def capture_input(source, name):
+            capture = root / f"{name}.raw"
+            with capture.open("wb") as samples, process(
+                ["parec", "--device=sound_mono", "--raw", "--format=s16le", "--rate=48000", "--channels=1",
+                 "--latency-msec=25", "--stream-name=EQ test"], env, root / f"{name}.log", stdout=samples,
+            ):
+                await_result(lambda: has_link(env, source, "parec"), f"{name} capture route")
+                rows = read_status(env)
+                microphone = find(rows, "input", "sound_mono")["id"]
+                assert find(rows, "recording", "EQ test")["target_id"] == microphone, rows["recording"]
+                return rms(capture)
+
+        flat = capture_input("sound_mono", "flat")
         assert flat > 1000, flat
         eq(env, "input", "sound_mono", "set", 0, 0, -12, 0, 0, 0)
-        await_result(lambda: has_link(env, "sound.eq.in-", "parec"), "open recorder through input EQ")
-        cut = rms(capture)
+        cut = capture_input("sound.eq.in-", "equalized")
         assert 0.08 < cut / flat < 0.45, (flat, cut)
-        rows = read_status(env)
-        microphone = find(rows, "input", "sound_mono")["id"]
-        assert find(rows, "recording", "EQ test")["target_id"] == microphone, rows["recording"]
         eq(env, "input", "sound_mono", "off")
-        await_result(lambda: has_link(env, "sound_mono", "parec"), "input bypass")
-        assert 0.85 < rms(capture) / flat < 1.15, "input bypass level"
+        assert 0.85 < capture_input("sound_mono", "bypassed") / flat < 1.15, "input bypass level"
         assert eq_status(env, "input", "sound_mono")["bands"][2]["gain_db"] == -12
 
     with process([BINARY, "--tab", "output"], env, root / "eq-ui.log") as ui:
@@ -489,7 +499,7 @@ def main():
         if os.environ.get("SOUND_TEST_LAUNCH"):
             launch_test(env, root, os.environ["SOUND_TEST_LAUNCH"])
         if backend:
-            eq_test(env, root, speakers_module, stream["id"])
+            eq_test(env, root, speakers_module, stream["id"], tone)
             levels = eq_status(env, "output", "sound_speakers")["bands"]
             audio_session.close()
             server(stack, root, env)

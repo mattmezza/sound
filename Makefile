@@ -57,7 +57,7 @@ $(BUILD)/assets/embedded.o: assets/embedded.S assets/Geist-Regular.ttf assets/Ge
 -include $(OBJECTS:.o=.d)
 
 check: all
-	xvfb-run -a -s '-screen 0 1280x900x24' python3 tests/mixer.py "$(BUILD)/sound"
+	xvfb-run -a -s '-screen 0 1280x900x24 -noreset' python3 tests/mixer.py "$(BUILD)/sound"
 
 install: all
 	install -d "$(DESTDIR)$(BINDIR)" "$(DESTDIR)$(DATADIR)/sound" \
