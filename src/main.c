@@ -322,7 +322,10 @@ pick(const Config *config, const char *prompt, const char *const *labels, size_t
         fclose(output);
         char rows[12];
         snprintf(rows, sizeof(rows), "%u", (unsigned)(count > 10 ? 10 : count));
-        execlp(config->picker, config->picker, "-i", "-l", rows, "-p", prompt, (char *)NULL);
+        if (!strcmp(config->picker, "launch"))
+            execlp(config->picker, config->picker, "pick", "--require-match", "-l", rows, "-p", prompt, (char *)NULL);
+        else
+            execlp(config->picker, config->picker, "-i", "-l", rows, "-p", prompt, (char *)NULL);
         _exit(127);
     }
     int result = -2, status;
@@ -349,6 +352,14 @@ pick(const Config *config, const char *prompt, const char *const *labels, size_t
     return result;
 }
 
+static bool
+launch_visible(Audio *audio, const Config *config, AudioKind kind, const AudioItem *item)
+{
+    return !strcmp(item->name, audio_default(audio, kind)) ||
+        ((!item->is_monitor || config->show_monitors) && (!item->is_virtual || config->show_virtual) &&
+         (item->availability != UNAVAILABLE || config->show_unavailable));
+}
+
 static int
 launch_device(Audio *audio, const Config *config, AudioKind kind)
 {
@@ -364,9 +375,7 @@ launch_device(Audio *audio, const Config *config, AudioKind kind)
     for (size_t i = 0; i < list->count; i++) {
         const AudioItem *item = &list->items[i];
         bool is_default = !strcmp(item->name, audio_default(audio, kind));
-        if (!is_default && ((item->is_monitor && !config->show_monitors) ||
-            (item->is_virtual && !config->show_virtual) ||
-            (item->availability == UNAVAILABLE && !config->show_unavailable))) continue;
+        if (!launch_visible(audio, config, kind, item)) continue;
         strcpy(names[count], item->name);
         snprintf(labels[count], sizeof(*labels), "%s%s  [%u]", item->label,
             is_default ? " (default)" : "", item->id);
@@ -389,14 +398,14 @@ launch_device(Audio *audio, const Config *config, AudioKind kind)
     return status;
 }
 
+enum { OPEN, SWITCH_OUTPUT, SWITCH_INPUT, TOGGLE_OUTPUT, TOGGLE_INPUT, LOUDER, QUIETER };
+static const char *const choices[] = {"Open mixer", "Switch output...", "Switch input...", "Toggle output mute",
+    "Toggle mic mute", "Raise output volume", "Lower output volume"};
+static const char *const tokens[] = {"mixer", "output", "input", "mute-output", "mute-input", "louder", "quieter"};
+
 static int
-launch(const Config *config)
+launch_action(const Config *config, int choice)
 {
-    enum { OPEN, SWITCH_OUTPUT, SWITCH_INPUT, TOGGLE_OUTPUT, TOGGLE_INPUT, LOUDER, QUIETER };
-    const char *const choices[] = {"Open mixer", "Switch output...", "Switch input...", "Toggle output mute",
-        "Toggle mic mute", "Raise output volume", "Lower output volume"};
-    int choice = pick(config, "Sound", choices, sizeof(choices) / sizeof(*choices));
-    if (choice < 0) return choice == -2;
     if (choice == OPEN) return mixer(config, config->tab);
     Audio *audio = audio_open();
     if (!audio) return error("Unable to initialize audio");
@@ -421,6 +430,53 @@ launch(const Config *config)
     return rc;
 }
 
+static int
+launch_panel(const Config *config, const char *verb, const char *token)
+{
+    bool items = !strcmp(verb, "--items");
+    if (!items && (strcmp(verb, "--run") || !token)) return 2;
+    if (items && !token) {
+        for (size_t i = 0; i < sizeof(choices) / sizeof(*choices); i++)
+            printf("%s\t%s\t%s\n", i == OPEN ? "open" : i <= SWITCH_INPUT ? "menu" : "run", tokens[i], choices[i]);
+        return ferror(stdout) ? 1 : 0;
+    }
+    if (!items) {
+        for (size_t i = 0; i < sizeof(tokens) / sizeof(*tokens); i++)
+            if (i != SWITCH_OUTPUT && i != SWITCH_INPUT && !strcmp(tokens[i], token)) return launch_action(config, (int)i);
+    }
+    AudioKind kind;
+    if (items && !strcmp(token, "output")) kind = OUTPUT;
+    else if (items && !strcmp(token, "input")) kind = INPUT;
+    else if (!items && !strncmp(token, "output:", 7)) kind = OUTPUT;
+    else if (!items && !strncmp(token, "input:", 6)) kind = INPUT;
+    else return 2;
+    Audio *audio = audio_open();
+    if (!audio) return error("Unable to initialize audio");
+    int status = 0;
+    if (!wait_audio(audio)) status = audio_failure(audio, "Audio server unavailable");
+    else if (items) {
+        const char *prefix = kind == OUTPUT ? "output" : "input";
+        const AudioList *list = audio_list(audio, kind);
+        for (size_t i = 0; i < list->count; i++) {
+            const AudioItem *item = &list->items[i];
+            if (item->availability == UNAVAILABLE || !launch_visible(audio, config, kind, item) ||
+                strpbrk(item->name, "\t\r\n")) continue;
+            char label[sizeof(item->name)];
+            snprintf(label, sizeof(label), "%s", *item->label ? item->label : item->name);
+            for (char *p = label; *p; p++) if (*p == '\t' || *p == '\n' || *p == '\r') *p = ' ';
+            printf("run\t%s:%s\t%s\t%s\n", prefix, item->name, label,
+                !strcmp(item->name, audio_default(audio, kind)) ? "Default" : "");
+        }
+        status = ferror(stdout);
+    } else {
+        const AudioItem *item = audio_resolve(audio, kind, strchr(token, ':') + 1);
+        status = item && item->availability != UNAVAILABLE ? apply(audio, kind, item, SET_DEFAULT, 0, NULL) :
+            error("Device is unavailable");
+    }
+    audio_close(audio);
+    return status;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -440,7 +496,14 @@ main(int argc, char **argv)
     if (count == 0) return mixer(&config, config.tab);
     if (count == 2 && !strcmp(args[0], "--tab") && config_tab(args[1], &config.tab))
         return mixer(&config, config.tab);
-    if (count == 1 && !strcmp(args[0], "launch")) return launch(&config);
+    if (!strcmp(args[0], "launch")) {
+        if (count == 1) {
+            int choice = pick(&config, "Sound", choices, sizeof(choices) / sizeof(*choices));
+            return choice < 0 ? choice == -2 : launch_action(&config, choice);
+        }
+        if (count <= 3) return launch_panel(&config, args[1], count == 3 ? args[2] : NULL);
+        return 2;
+    }
     bool status = !strcmp(args[0], "status");
     bool watching = !strcmp(args[0], "watch");
     bool json = count == 2 && !strcmp(args[1], "--json");

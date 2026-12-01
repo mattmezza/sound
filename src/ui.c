@@ -260,12 +260,12 @@ volume_controls(View *view, const AudioItem *item, float width, bool meter)
 {
     cui_theme *t = &view->theme;
     if (!item->has_volume) return false;
+    float limit = view->config->max_volume;
     float readout = px(view, 119), gap = px(view, 14), track = fmaxf(px(view, 100), width - readout - gap);
     bool changed = false;
     if (box(view, 0, (cui_box){.width = -1, .row = true, .height = px(view, 33),
         .align_y = CUI_ALIGN_CENTER, .gap = gap})) {
         if (box(view, 0, (cui_box){.width = track, .gap = px(view, 1)})) {
-            float limit = view->config->max_volume;
             float volume = fminf(limit, audio_volume(item));
             if (slider(view, "volume", "Volume", track, &volume, 0, limit, !item->writable, item->muted)) {
                 changed = mutate(view, view->tab, item, SET_VOLUME, volume, NULL);
@@ -277,12 +277,41 @@ volume_controls(View *view, const AudioItem *item, float width, bool meter)
             .align_y = CUI_ALIGN_CENTER, .align_x = CUI_ALIGN_END})) {
             char percentage[24], gain[24];
             snprintf(percentage, sizeof(percentage), "%.0f%%", audio_volume(item));
-            text(view, percentage, 15, item->muted ? t->muted : t->text, true, true);
+            cui_id control = id(view, "percentage");
+            if (box(view, control, (cui_box){.row = true, .width = px(view, 38), .height = px(view, 26),
+                .align_x = CUI_ALIGN_CENTER, .align_y = CUI_ALIGN_CENTER, .radius = t->radius, .background =
+                item->writable && cui_hovered(view->ui, control) ? mix(t->surface, t->accent, .14f) : t->surface})) {
+                cui_interact(view->ui, control, CUI_ROLE_LABEL, cui_string(percentage), !item->writable, false, 0);
+                /* Reserve vertical wheel events over this value before the enclosing list scrolls. */
+                cui_set_semantic_details(view->ui, control, (cui_semantic_details){
+                    .pointer_activatable = item->writable, .scrollable = item->writable,
+                    .orientation = CUI_ORIENTATION_VERTICAL, .scroll_axis_lock = true,
+                    .scroll_y = 1, .scroll_max_y = 2, .touch_scroll_disabled = true});
+                text(view, percentage, 15, item->muted ? t->muted : t->text, true, true);
+                float volume = audio_volume(item), next = volume;
+                size_t count;
+                const cui_event *events = cui_frame_events(view->ui, &count);
+                for (size_t i = 0; item->writable && i < count; i++) {
+                    if (cui_event_consumed(view->ui, i) || cui_event_target(view->ui, i) != control) continue;
+                    if (events[i].type == CUI_EVENT_SCROLL) {
+                        next = fmaxf(0, fminf(fmaxf(limit, next), next + events[i].dy * view->config->volume_step));
+                    } else if (events[i].type == CUI_EVENT_POINTER_DOWN && events[i].pointer_button == CUI_POINTER_SECONDARY) {
+                        next = next > 0 ? 0 : 100;
+                    } else continue;
+                    cui_consume_event(view->ui, i);
+                }
+                if (next != volume)
+                    changed = mutate(view, view->tab, item, SET_VOLUME, next, NULL) || changed;
+                end(view);
+            }
             double db = audio_decibels(item);
             if (!isnan(db)) {
                 if (isinf(db)) snprintf(gain, sizeof(gain), "−∞ dB");
                 else snprintf(gain, sizeof(gain), "%+.1f dB", db);
-                text(view, gain, 11, t->muted, true, false);
+                if (box(view, 0, (cui_box){.row = true, .width = px(view, 55), .align_x = CUI_ALIGN_END})) {
+                    text(view, gain, 11, t->muted, true, false);
+                    end(view);
+                }
             }
             end(view);
         }
@@ -389,7 +418,12 @@ row(View *view, const AudioItem *item, float width, bool onscreen)
                 if (*detail) ellipsize(view, "item-detail", detail, view->config->font_size - 2, t->muted, false);
                 end(view);
             }
-            if (device && is_default(view, view->tab, item)) pill(view, "Default", t->accent);
+            if (device) {
+                if (is_default(view, view->tab, item)) pill(view, "Default", t->accent);
+                else if (item->availability != UNAVAILABLE &&
+                    button(view, "set-default", "Make default", true, false, 0))
+                    mutate(view, view->tab, item, SET_DEFAULT, 0, NULL);
+            }
             if (device && audio_usage(view->audio, view->tab, item->id)) pill(view, "In use", view->signal);
             if (device && item->availability == UNAVAILABLE) pill(view, "Unavailable", t->muted);
             if (!device && !card && !item->running) pill(view, "Paused", t->muted);
@@ -556,7 +590,7 @@ device_details(View *view, const AudioItem *item, float width, float height)
                 view->config->font_size, t->text, true);
             if (mute_button(view, item)) mutate(view, view->tab, item, SET_MUTE, !item->muted, NULL);
             if (is_default(view, view->tab, item)) pill(view, "Default", t->accent);
-            else if (button(view, "set-default", "Set as default", true, item->availability == UNAVAILABLE, 0))
+            else if (button(view, "set-default", "Make default", true, item->availability == UNAVAILABLE, 0))
                 mutate(view, view->tab, item, SET_DEFAULT, 0, NULL);
             end(view);
         }

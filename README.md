@@ -45,7 +45,9 @@ PulseAudio-compatible audio socket. PipeWire provides that socket through
   The audio server handles device discovery and Bluetooth pairing.
 
 Use **1–5** to switch tabs, **Tab** to focus controls, arrow keys to adjust a
-focused slider, and **Esc** to go back or close the mixer. The volume readout
+focused slider, **Esc** to go back or close the mixer, and **Ctrl+W** to close
+from any page. Scroll over the volume percentage to adjust it in configurable
+steps. Right-click the percentage to switch between 0% and 100%. The readout
 shows gain in dB when the server supports it. The meter shows the signal peak.
 Amplification above 100% requires an explicit `max_volume` setting.
 
@@ -99,7 +101,11 @@ actions.
 [workflow Sound]
 keywords=sound audio volume mixer microphone input output sink source headphones
 command=sound launch
+menu=true
 ```
+
+With Launch's in-window workflow support, device selection and quick actions
+stay in the palette. `sound launch` also works as a standalone Launch picker.
 
 ## Build and release
 

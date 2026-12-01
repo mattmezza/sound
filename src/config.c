@@ -116,7 +116,7 @@ bool
 config_read(Config *config, const char *path)
 {
     *config = (Config){.width = 720, .height = 560, .radius = -1, .font_size = 14, .scale = 1,
-        .max_volume = 100, .volume_step = 5, .animations = true, .meters = true, .picker = "launch-dmenu"};
+        .max_volume = 100, .volume_step = 5, .animations = true, .meters = true, .picker = "launch"};
     for (int i = 0; i < COLOR_COUNT; i++) config->colors[i] = -1;
     char fallback[4096];
     bool explicit_path = path != NULL;

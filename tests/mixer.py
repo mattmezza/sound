@@ -135,8 +135,8 @@ def select_window(env):
     return result.stdout.strip().split()[0] if result.stdout.strip() else None
 
 
-def click(window, x, y, env):
-    command("xdotool", "mousemove", "--window", window, x, y, "click", 1, env=env)
+def click(window, x, y, env, button=1):
+    command("xdotool", "mousemove", "--window", window, x, y, "click", button, env=env)
     time.sleep(0.13)
 
 
@@ -232,6 +232,11 @@ def main():
 
         with process([BINARY, "--tab", "playback"], env, root / "mixer.log") as ui:
             window = await_result(lambda: select_window(env), "Sound X11 window")
+            properties = command("xprop", "-id", window, "WM_CLASS", "_NET_WM_WINDOW_TYPE", env=env).stdout
+            assert '"sound", "Sound"' in properties and "_NET_WM_WINDOW_TYPE_DIALOG" in properties, properties
+            geometry = command("xdotool", "getwindowgeometry", "--shell", window, env=env).stdout
+            assert all(f"{key}={value}\n" in geometry for key, value in
+                       {"X": 280, "Y": 170, "WIDTH": 720, "HEIGHT": 560}.items()), geometry
             command("xdotool", "windowfocus", window, env=env)
             time.sleep(0.45)
             playback_image = snapshot(window, "playback.png", env)
@@ -243,6 +248,23 @@ def main():
             click(window, 250, 244, env)
             level = find(read_status(env), "output", "sound_speakers")["volume_percent"]
             assert 36 <= level <= 47, level
+            def volume():
+                return find(read_status(env), "output", "sound_speakers")["volume_percent"]
+
+            click(window, 604, 248, env, 4)
+            await_result(lambda: abs(volume() - level - 5) < 0.1, "wheel on percent readout")
+            click(window, 250, 244, env, 5)
+            click(window, 651, 248, env, 5)
+            assert abs(volume() - level - 5) < 0.1, volume()
+            click(window, 604, 248, env, 3)
+            await_result(lambda: volume() == 0, "right click to zero")
+            click(window, 604, 248, env, 3)
+            await_result(lambda: volume() == 100, "right click to 100 percent")
+            click(window, 480, 317, env)
+            await_result(lambda: read_status(env)["default_output"] == "sound_headphones", "Make default button")
+            command(BINARY, "output", "sound_speakers", "default", env=env)
+            time.sleep(0.2)
+            command(BINARY, "output", "sound_speakers", "volume", str(level), env=env)
             click(window, 557, 203, env)
             await_result(lambda: find(read_status(env), "output", "sound_speakers")["muted"],
                          "GUI mute update")
@@ -258,8 +280,9 @@ def main():
             click(window, 632, 203, env)
             def input_test_open():
                 result = command("pactl", "-f", "json", "list", "source-outputs", env=env)
+                microphone = find(read_status(env), "input", "sound_microphone")["id"]
                 return any(
-                    row["properties"].get("sound.internal.meter") == "1"
+                    row["properties"].get("sound.internal.meter") == "1" and int(row["source"]) == microphone
                     for row in json.loads(result.stdout)
                 )
 
@@ -278,7 +301,7 @@ def main():
             await_result(lambda: find(read_status(env), "output", "sound_usb"), "new output to appear")
             command("pactl", "unload-module", hotplug, env=env)
             await_result(lambda: not find(read_status(env), "output", "sound_usb"), "output removed")
-            command("xdotool", "key", "Escape", env=env)
+            command("xdotool", "key", "ctrl+w", env=env)
             assert ui.wait(4) == 0, (root / "mixer.log").read_text()
 
         assert playback.poll() is None, (root / "playback.log").read_text()

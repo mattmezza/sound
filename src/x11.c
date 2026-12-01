@@ -210,7 +210,8 @@ present(X11 *x)
 static cui_key
 keycode(KeySym symbol)
 {
-    if (symbol >= XK_0 && symbol <= XK_9) return cui_key_from_character((char)symbol);
+    if ((symbol >= XK_0 && symbol <= XK_9) || symbol == XK_w || symbol == XK_W)
+        return cui_key_from_character((char)symbol);
     switch (symbol) {
     case XK_Escape: return CUI_KEY_ESCAPE;
     case XK_Tab: case XK_ISO_Left_Tab: return CUI_KEY_TAB;
@@ -241,8 +242,8 @@ button_event(X11 *x, XButtonEvent event, bool down)
     if (event.button >= Button4) {
         if (down && event.button <= 7) {
             cui_event scroll = {.type = CUI_EVENT_SCROLL, .x = event.x, .y = event.y,
-                .dy = event.button == Button4 ? -1 : event.button == Button5 ? 1 : 0,
-                .dx = event.button == 6 ? -1 : event.button == 7 ? 1 : 0,
+                .dy = event.button == Button4 ? 1 : event.button == Button5 ? -1 : 0,
+                .dx = event.button == 6 ? 1 : event.button == 7 ? -1 : 0,
                 .modifiers = modifiers(event.state)};
             cui_queue_event(x->context, scroll);
         }
@@ -281,6 +282,10 @@ handle(X11 *x, XEvent event, const Config *config)
     case KeyPress: case KeyRelease: {
         cui_key key = keycode(XLookupKeysym(&event.xkey, 0));
         unsigned mods = modifiers(event.xkey.state);
+        if (event.type == KeyPress && key == CUI_KEY_W && mods == CUI_MOD_CTRL) {
+            x->closed = true;
+            break;
+        }
         if (event.type == KeyPress && view_key(&x->view, key, mods)) break;
         if (event.type == KeyPress && key == CUI_KEY_ESCAPE && !mods) x->closed = true;
         else if (key != CUI_KEY_NONE) cui_queue_event(x->context, (cui_event){
@@ -310,7 +315,9 @@ open_window(X11 *x, const Config *config)
     x->width = (int)fminf(config->width * config->scale, DisplayWidth(x->display, x->screen));
     x->height = (int)fminf(config->height * config->scale, DisplayHeight(x->display, x->screen));
     XSelectInput(x->display, x->root, PropertyChangeMask);
-    x->window = XCreateSimpleWindow(x->display, x->root, 0, 0, (unsigned)x->width,
+    int left = (DisplayWidth(x->display, x->screen) - x->width) / 2;
+    int top = (DisplayHeight(x->display, x->screen) - x->height) / 2;
+    x->window = XCreateSimpleWindow(x->display, x->root, left, top, (unsigned)x->width,
         (unsigned)x->height, 0, 0, 0x101014);
     XSelectInput(x->display, x->window, StructureNotifyMask | ExposureMask | KeyPressMask |
         KeyReleaseMask | FocusChangeMask | ButtonPressMask | ButtonReleaseMask | PointerMotionMask |
@@ -321,6 +328,10 @@ open_window(X11 *x, const Config *config)
     XChangeProperty(x->display, x->window, name, utf8, 8, PropModeReplace, (const unsigned char *)"Sound", 5);
     XClassHint class_hint = {.res_name = "sound", .res_class = "Sound"};
     XSetClassHint(x->display, x->window, &class_hint);
+    Atom type = XInternAtom(x->display, "_NET_WM_WINDOW_TYPE", False);
+    Atom dialog = XInternAtom(x->display, "_NET_WM_WINDOW_TYPE_DIALOG", False);
+    XChangeProperty(x->display, x->window, type, XA_ATOM, 32, PropModeReplace,
+        (const unsigned char *)&dialog, 1);
     XSizeHints hints = {.flags = PMinSize, .min_width = (int)fminf(510 * config->scale, x->width),
         .min_height = (int)fminf(340 * config->scale, x->height)};
     XSetWMNormalHints(x->display, x->window, &hints);
