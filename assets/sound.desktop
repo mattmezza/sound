@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Sound
+Comment=Adjust audio devices and application volumes
+Exec=sound
+Icon=sound
+Terminal=false
+StartupWMClass=Sound
+Categories=AudioVideo;Audio;Mixer;
+Keywords=volume;audio;mixer;microphone;headphones;PipeWire;PulseAudio;
