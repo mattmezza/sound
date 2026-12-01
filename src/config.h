@@ -9,7 +9,7 @@ typedef struct {
     int width, height, radius, font_size, max_volume, volume_step;
     float scale;
     AudioKind tab;
-    bool animations, meters, show_monitors, show_unavailable;
+    bool animations, meters, show_monitors, show_virtual, show_unavailable;
     long colors[COLOR_COUNT];
     char font[1024], mono[1024], picker[256];
 } Config;

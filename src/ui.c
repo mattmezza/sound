@@ -59,7 +59,7 @@ view_init(View *view, const Config *config, Audio *audio, cui_context *context, 
 {
     *view = (View){.ui = context, .config = config, .audio = audio, .tab = tab,
         .selection = PA_INVALID_INDEX, .testing = PA_INVALID_INDEX,
-        .monitors = config->show_monitors, .unavailable = config->show_unavailable};
+        .monitors = config->show_monitors, .virtual_devices = config->show_virtual, .unavailable = config->show_unavailable};
     view_theme(view, color_defaults, config->radius < 0 ? 6 : config->radius);
 }
 
@@ -294,9 +294,12 @@ volume_controls(View *view, const AudioItem *item, float width, bool meter)
 static bool
 visible(View *view, const AudioItem *item)
 {
+    bool is_default = !strcmp(item->name, audio_default(view->audio, view->tab));
+    bool active = (view->tab == OUTPUT || view->tab == INPUT) && audio_usage(view->audio, view->tab, item->id);
+    if (is_default || active) return true;
     if (item->is_monitor && !view->monitors) return false;
-    if (item->availability == UNAVAILABLE && !view->unavailable &&
-        strcmp(item->name, audio_default(view->audio, view->tab)) != 0) return false;
+    if (item->is_virtual && !view->virtual_devices) return false;
+    if (item->availability == UNAVAILABLE && !view->unavailable) return false;
     return true;
 }
 
@@ -321,7 +324,8 @@ static void
 meter_need(View *view, const AudioItem *item)
 {
     audio_meter(view->audio, view->tab, item);
-    view->needs_meter_tick = true;
+    if (audio_meter_state(view->audio, view->tab, item->id) != METER_UNAVAILABLE)
+        view->needs_meter_tick = true;
 }
 
 static bool
@@ -594,7 +598,11 @@ device_details(View *view, const AudioItem *item, float width, float height)
             if (testing) {
                 if (!item->muted) meter_need(view, item);
                 signal_meter(view, audio_peak(view->audio, INPUT, item->id), inside, px(view, 5));
-                text(view, item->muted ? "Input is muted." : "Speak to check the input level.", 12, t->muted, false, false);
+                MeterState state = audio_meter_state(view->audio, INPUT, item->id);
+                const char *description = item->muted ? "Input is muted." :
+                    state == METER_UNAVAILABLE ? "Level meter unavailable." :
+                    state == METER_CONNECTING ? "Opening input..." : "Speak to check the input level.";
+                text(view, description, 12, t->muted, false, false);
             }
             end(view);
         }
@@ -698,7 +706,12 @@ view_frame(View *view, float width, float height, double elapsed, float dt)
                         view->monitors = !view->monitors;
                         cui_invalidate(view->ui);
                     }
-                    if ((view->tab == OUTPUT || view->tab == INPUT) && button(view, "unavailable",
+                    bool devices = view->tab == OUTPUT || view->tab == INPUT;
+                    if (devices && button(view, "virtual", view->virtual_devices ? "Hide virtual" : "Show virtual", false, false, 0)) {
+                        view->virtual_devices = !view->virtual_devices;
+                        cui_invalidate(view->ui);
+                    }
+                    if (devices && button(view, "unavailable",
                         view->unavailable ? "Hide unavailable" : "Show unavailable", false, false, 0)) {
                         view->unavailable = !view->unavailable;
                         cui_invalidate(view->ui);

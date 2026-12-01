@@ -22,6 +22,7 @@ static const char help[] =
     "  sound output|input DEVICE volume PERCENT|+STEP|-STEP\n"
     "  sound output|input DEVICE mute on|off|toggle\n"
     "  sound output|input DEVICE default | port NAME | balance -100..100\n"
+    "  sound input DEVICE test [SECONDS]  # JSON peak sample, default 2s\n"
     "  sound playback|recording ID volume PERCENT | mute on|off|toggle\n"
     "  sound playback|recording ID move DEVICE | balance -100..100\n"
     "  sound profile CARD set NAME\n"
@@ -118,9 +119,9 @@ json_item(Audio *audio, AudioKind kind, const AudioItem *item)
     json_string(item->selected);
     fputs(",\"availability\":", stdout);
     json_string(availability(item->availability));
-    printf(",\"default\":%s,\"running\":%s,\"muted\":%s,\"monitor\":%s,\"volume_writable\":%s",
+    printf(",\"default\":%s,\"running\":%s,\"muted\":%s,\"monitor\":%s,\"virtual\":%s,\"volume_writable\":%s",
         truth(device && *item->name && !strcmp(item->name, audio_default(audio, kind))),
-        truth(item->running), truth(item->muted), truth(item->is_monitor), truth(item->writable));
+        truth(item->running), truth(item->muted), truth(item->is_monitor), truth(item->is_virtual), truth(item->writable));
     if (device) printf(",\"active_streams\":%zu", audio_usage(audio, kind, item->id));
     fputs(",\"volume_percent\":", stdout);
     if (item->has_volume) printf("%.2f", audio_volume(item));
@@ -220,6 +221,39 @@ percent(const char *text, double *value)
 }
 
 static int
+input_test(Audio *audio, const AudioItem *item, const char *argument)
+{
+    long seconds = 2;
+    if (argument) {
+        char *end;
+        errno = 0;
+        seconds = strtol(argument, &end, 10);
+        if (!*argument || *end || errno || seconds < 1 || seconds > 30) return 2;
+    }
+    uint32_t id = item->id;
+    bool muted = item->muted;
+    float peak = 0;
+    if (!muted) {
+        audio_meter(audio, INPUT, item);
+        int64_t deadline = monotonic_ms() + 1000 * seconds;
+        while (monotonic_ms() < deadline) {
+            if (audio_meter_state(audio, INPUT, id) == METER_UNAVAILABLE)
+                return error("Could not meter this input");
+            if (audio_step(audio, -1, 25) < 0 || !audio_find(audio, INPUT, id))
+                return error("Input disconnected during the test");
+            peak = fmaxf(peak, audio_peak(audio, INPUT, id));
+        }
+        if (audio_meter_state(audio, INPUT, id) != METER_READY)
+            return error("Audio server did not start the input test");
+    }
+    printf("{\"schema_version\":1,\"input_id\":%u,\"muted\":%s,\"peak\":%.4f,\"peak_dbfs\":", id, truth(muted), peak);
+    if (peak > 0) printf("%.2f", 20 * log10f(peak));
+    else fputs("null", stdout);
+    puts("}");
+    return ferror(stdout) ? 1 : 0;
+}
+
+static int
 control(Audio *audio, const Config *config, int argc, char **argv)
 {
     AudioKind kind;
@@ -228,6 +262,7 @@ control(Audio *audio, const Config *config, int argc, char **argv)
     if (!item) return error("No such audio item. Use sound status --json to list items.");
     const char *verb = argv[2], *argument = argc == 4 ? argv[3] : NULL;
     double value;
+    if (kind == INPUT && !strcmp(verb, "test")) return input_test(audio, item, argument);
     if (!argument && !strcmp(verb, "default"))
         return apply(audio, kind, item, SET_DEFAULT, 0, NULL);
     if (!argument) return 2;
@@ -328,10 +363,13 @@ launch_device(Audio *audio, const Config *config, AudioKind kind)
     size_t count = 0;
     for (size_t i = 0; i < list->count; i++) {
         const AudioItem *item = &list->items[i];
-        if (item->is_monitor || item->availability == UNAVAILABLE) continue;
+        bool is_default = !strcmp(item->name, audio_default(audio, kind));
+        if (!is_default && ((item->is_monitor && !config->show_monitors) ||
+            (item->is_virtual && !config->show_virtual) ||
+            (item->availability == UNAVAILABLE && !config->show_unavailable))) continue;
         strcpy(names[count], item->name);
         snprintf(labels[count], sizeof(*labels), "%s%s  [%u]", item->label,
-            !strcmp(item->name, audio_default(audio, kind)) ? " (default)" : "", item->id);
+            is_default ? " (default)" : "", item->id);
         for (char *p = labels[count]; *p; p++) if (*p == '\n' || *p == '\r') *p = ' ';
         rows[count] = labels[count];
         count++;

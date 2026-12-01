@@ -166,6 +166,7 @@ sink_info(pa_context *context, const pa_sink_info *info, int end, void *data)
         info->volume, info->channel_map, info->mute, info->state == PA_SINK_RUNNING,
         info->flags & PA_SINK_DECIBEL_VOLUME);
     item->monitor = info->monitor_source;
+    item->is_virtual = !(info->flags & PA_SINK_HARDWARE) && info->card == PA_INVALID_INDEX;
     if (info->active_port) {
         copy(item->selected, sizeof(item->selected), info->active_port->name);
         copy(item->detail, sizeof(item->detail), info->active_port->description);
@@ -190,6 +191,8 @@ source_info(pa_context *context, const pa_source_info *info, int end, void *data
         info->volume, info->channel_map, info->mute, info->state == PA_SOURCE_RUNNING,
         info->flags & PA_SOURCE_DECIBEL_VOLUME);
     item->is_monitor = info->monitor_of_sink != PA_INVALID_INDEX;
+    item->is_virtual = !item->is_monitor && !(info->flags & PA_SOURCE_HARDWARE) &&
+        info->card == PA_INVALID_INDEX;
     item->monitor = info->monitor_of_sink;
     if (info->active_port) {
         copy(item->selected, sizeof(item->selected), info->active_port->name);
@@ -697,6 +700,19 @@ audio_meters_prune(Audio *audio)
         if (meter->stream && !meter->wanted) meter_close(meter);
         meter->wanted = false;
     }
+}
+
+MeterState
+audio_meter_state(const Audio *audio, AudioKind kind, uint32_t id)
+{
+    for (size_t i = 0; i < MAX_METERS; i++) {
+        const Meter *meter = &audio->meters[i];
+        if (!meter->stream || meter->kind != kind || meter->id != id) continue;
+        pa_stream_state_t state = pa_stream_get_state(meter->stream);
+        if (state == PA_STREAM_READY) return METER_READY;
+        if (state == PA_STREAM_CREATING) return METER_CONNECTING;
+    }
+    return METER_UNAVAILABLE;
 }
 
 float

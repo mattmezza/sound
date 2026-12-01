@@ -18,7 +18,7 @@ typedef struct {
     Page page;
     uint32_t selection, testing;
     char selection_name[512], testing_name[512], notice[256];
-    bool monitors, unavailable, needs_meter_tick;
+    bool monitors, virtual_devices, unavailable, needs_meter_tick;
     int64_t notice_until;
     uint64_t failures;
 } View;

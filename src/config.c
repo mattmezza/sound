@@ -101,6 +101,7 @@ settings(Config *c, const char *section, const char *key, const char *text)
         if (!strcmp(key, "volume_step")) return number(text, &c->volume_step, 1, 25);
         if (!strcmp(key, "meters")) return boolean(text, &c->meters);
         if (!strcmp(key, "show_monitors")) return boolean(text, &c->show_monitors);
+        if (!strcmp(key, "show_virtual")) return boolean(text, &c->show_virtual);
         if (!strcmp(key, "show_unavailable")) return boolean(text, &c->show_unavailable);
     }
     if (!strcmp(section, "launch") && !strcmp(key, "picker")) {

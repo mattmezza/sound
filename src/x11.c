@@ -330,7 +330,7 @@ open_window(X11 *x, const Config *config)
     return x->gc != NULL && resize(x);
 }
 
-static void
+static bool
 run(X11 *x, const Config *config, Audio *audio)
 {
     int fd = ConnectionNumber(x->display);
@@ -368,9 +368,9 @@ run(X11 *x, const Config *config, Audio *audio)
             x->dirty = false;
             x->exposed = true;
             last = now;
-            if (!x->rendered && cui_last_error(x->context) != CUI_OK) {
+            if (!x->rendered) {
                 fprintf(stderr, "sound: CUI could not render a frame (%d)\n", cui_last_error(x->context));
-                break;
+                return false;
             }
         }
         if (x->exposed && x->rendered) { present(x); x->exposed = false; }
@@ -379,8 +379,9 @@ run(X11 *x, const Config *config, Audio *audio)
         else if (x->view.needs_meter_tick) wake = last + 40;
         if (offline && retry < wake) wake = retry;
         if (x->view.notice_until && x->view.notice_until < wake) wake = x->view.notice_until;
-        if (audio_step(audio, fd, (int)fmax(0, wake - monotonic_ms())) < 0) break;
+        if (audio_step(audio, fd, (int)fmax(0, wake - monotonic_ms())) < 0) return false;
     }
+    return true;
 }
 
 int
@@ -412,8 +413,7 @@ mixer(const Config *config, AudioKind tab)
     x.view.ui = x.context;
     XMapRaised(x.display, x.window);
     XFlush(x.display);
-    run(&x, config, audio);
-    status = 0;
+    status = run(&x, config, audio) ? 0 : 1;
 
 cleanup:
     if (status) fputs("sound: could not initialize the mixer\n", stderr);

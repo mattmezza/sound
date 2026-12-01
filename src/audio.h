@@ -17,7 +17,7 @@ typedef struct {
 typedef struct {
     uint32_t id, target, card, monitor, client;
     char name[512], label[256], detail[256], selected[256];
-    bool muted, running, has_volume, writable, decibels, is_monitor;
+    bool muted, running, has_volume, writable, decibels, is_monitor, is_virtual;
     Availability availability;
     pa_cvolume volume;
     pa_channel_map channels;
@@ -31,6 +31,7 @@ typedef struct {
 } AudioList;
 
 typedef struct Audio Audio;
+typedef enum { METER_UNAVAILABLE, METER_CONNECTING, METER_READY } MeterState;
 typedef enum { AUDIO_CONNECTING, AUDIO_READY, AUDIO_OFFLINE } AudioState;
 typedef enum { SET_VOLUME, SET_MUTE, SET_BALANCE, SET_DEFAULT, MOVE_STREAM, SET_PORT, SET_PROFILE } AudioAction;
 
@@ -56,6 +57,7 @@ int audio_pending(const Audio *);
 uint64_t audio_failures(const Audio *);
 void audio_meter(Audio *, AudioKind, const AudioItem *);
 void audio_meters_prune(Audio *);
+MeterState audio_meter_state(const Audio *, AudioKind, uint32_t id);
 float audio_peak(const Audio *, AudioKind, uint32_t id);
 const char *audio_kind_name(AudioKind);
 int64_t monotonic_ms(void);
