@@ -1,0 +1,117 @@
+# Sound
+
+A fast X11 audio mixer for PipeWire and PulseAudio. Sound is written in C11
+with [CUI](https://github.com/mattmezza/cui) and fits alongside
+[mwm](https://github.com/mattmezza/mwm) and [Launch](https://github.com/mattmezza/launch).
+
+![Sound's Output tab shows the default speakers in use and a second output with its own volume](media/output.png)
+
+## Install
+
+Build locally with a C11 compiler, Make, pkg-config, and the development
+packages for Xlib, FreeType, HarfBuzz, and libpulse.
+
+```sh
+sudo make clean install
+```
+
+For a user install, run `make clean install PREFIX="$HOME/.local"` and ensure
+`~/.local/bin` is on your PATH. Run `sound` to open the mixer. The CLI can run
+from a terminal or script without an X11 display.
+
+For published releases on Linux x86-64 and AArch64, use the same command to
+install or upgrade. The installer verifies SHA-256 checksums, updates the
+executable atomically, and preserves existing configuration.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/mattmezza/sound/main/install.sh | sh
+```
+
+Append `-s -- v0.1.0` to `sh` to select a published version. The release
+executable is statically linked and still connects to your system’s X11 and
+PulseAudio-compatible audio socket. PipeWire provides that socket through
+`pipewire-pulse`.
+
+## Mix and route audio
+
+- **Playback** and **Recording** show a stream’s device, volume, and mute state.
+  Use **Move to...** to reroute it.
+- **Output** and **Input** show the default and which devices have active
+  streams. Open **Details...** to set a default, change ports, or adjust balance.
+- **Input → Details... → Start test** opens a peak meter. Stopping the test or
+  leaving the page closes its capture stream. A Bluetooth headset can switch
+  profiles while its microphone is in use.
+- **Profiles** selects card modes, including those exposed for Bluetooth headsets.
+  The audio server handles device discovery and Bluetooth pairing.
+
+Use **1–5** to switch tabs, **Tab** to focus controls, arrow keys to adjust a
+focused slider, and **Esc** to go back or close the mixer. The volume readout
+shows gain in dB when the server supports it. The meter shows the signal peak.
+Amplification above 100% requires an explicit `max_volume` setting.
+
+| Playback | Input test |
+| --- | --- |
+| ![Playback shows a music stream, its route and its level meter](media/playback.png) | ![The input device details show the microphone test and its peak meter](media/input.png) |
+
+## Configure
+
+`config.ini` lists every default. Copy it to
+`${XDG_CONFIG_HOME:-$HOME/.config}/sound/config.ini`, or run
+`sound --print-config` for the same file. Uncomment only the settings you
+want to set explicitly. Use `--config FILE` to load a different file.
+The config directory can be managed with GNU Stow.
+
+The theme starts with built-in defaults, then reads global Xresources,
+`mwm.*`, and `sound.*`. Explicit INI settings take precedence. Set resources
+such as `sound.accent`, `sound.cornerRadius`, and `sound.font` to customize
+Sound. Color and radius changes from `xrdb -merge` apply live. Restart Sound to
+change fonts or reload the INI. Geist and Geist Mono are embedded. Font
+overrides accept absolute paths. The resource precedence follows
+[Pinpass](https://github.com/mattmezza/pinpass).
+
+## Script it
+
+```sh
+sound status --json
+sound watch --json
+sound output @default volume +5%
+sound input @default mute toggle
+sound input @default test 2
+sound output alsa_output.example default
+sound playback 42 move @default
+sound profile bluez_card.example set a2dp-sink
+sound --tab input
+```
+
+`status --json` returns the complete inventory, including monitor sources,
+ports, and profiles. `watch --json` emits one JSON object per line, starting
+with an initial snapshot. Both carry `schema_version`. Use the reported
+device or card name and the current numeric ID for a stream. `@default`
+resolves to the default device in the requested direction. Input tests report
+the highest peak for the requested 1–30 seconds in JSON. Mutating commands
+wait for server acknowledgment and report failure with a nonzero exit code.
+Run `sound --help` for the command list.
+
+Add this workflow to Launch’s config for device pickers, mute, and volume
+actions.
+
+```ini
+[workflow Sound]
+keywords=sound audio volume mixer microphone input output sink source headphones
+command=sound launch
+```
+
+## Build and release
+
+`make check` uses Xvfb, xdotool, xwd, Python 3, and a private audio session.
+Install native PulseAudio or the PipeWire and WirePlumber tools, plus
+`pactl`, `paplay`, and `parec`. With both servers installed, set
+`SOUND_TEST_BACKEND=pipewire` to exercise PipeWire. The test uses virtual
+devices and synthetic audio.
+
+`make release name=v0.1.0` pushes a version tag from a commit on `origin/main`.
+GitHub Actions verifies static builds on both architectures and publishes the
+executables, checksums, installer, and relink archives after both tests pass.
+
+Sound’s code is [MIT licensed](LICENSE). The release archives include notices
+and relink inputs for the bundled libraries.

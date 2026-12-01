@@ -1,0 +1,23 @@
+Use Alpine Linux 3.23 on the architecture in the archive name. The packages
+file lists the build environment. Install build-base, pkgconf, libx11-dev,
+libx11-static, libxcb-static, freetype-dev, freetype-static, harfbuzz-dev,
+harfbuzz-static, bzip2-static, libpng-static, brotli-static, zlib-static,
+glib-static, gettext-static, pcre2-static and graphite2-static.
+
+Build and install sources/libXau-1.0.12.tar.xz with ./configure
+--prefix=/usr/local --enable-static --disable-shared and make install.
+
+The archive includes the PulseAudio sources and the script used to build its
+client libraries. Build them in a writable directory with the dependencies
+from tools/build-release.sh in the Sound repository. You may then modify or
+replace libpulse.a and libpulsecommon-17.0.a before relinking.
+
+From the extracted archive directory, set PULSE_LIBDIR to the directory
+containing those two static archives and run:
+
+  export PKG_CONFIG_PATH=/usr/local/lib/pkgconfig
+  find objects -name '*.o' | sort > objects.rsp
+  cc -static -Wl,--gc-sections -o sound @objects.rsp -Wl,--start-group \
+      $(pkg-config --static --libs x11 freetype2 harfbuzz) \
+      -L"$PULSE_LIBDIR" -lpulse -lpulsecommon-17.0 -lm -pthread -lstdc++ \
+      -Wl,--end-group

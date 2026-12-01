@@ -1,0 +1,78 @@
+name: Build Sound
+
+on:
+  push:
+    branches: [main]
+    tags: ['v[0-9]*']
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: sound-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        include:
+          - {arch: x86_64, runner: ubuntu-24.04}
+          - {arch: aarch64, runner: ubuntu-24.04-arm}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build and verify static executable
+        shell: bash
+        run: |
+          version=0.1.0-dev
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            version="$GITHUB_REF_NAME"
+          fi
+          mkdir dist
+          docker run --rm -v "$PWD:/src:ro" -v "$PWD/dist:/out" \
+            alpine:3.23 sh /src/tools/build-release.sh "$version" /out
+      - name: Test in private X11 and audio sessions
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb xauth xdotool x11-utils pulseaudio pulseaudio-utils
+          xvfb-run -a -s '-screen 0 1280x900x24' python3 tests/mixer.py "dist/sound-linux-$ARCH"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: sound-linux-${{ matrix.arch }}
+          path: dist/sound-linux-${{ matrix.arch }}*
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: sound-linux-*
+          path: dist
+          merge-multiple: true
+      - name: Publish release and assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cp install.sh assets/sound.desktop assets/sound.svg dist/
+          cd dist
+          sha256sum -c sound-linux-x86_64.sha256 sound-linux-aarch64.sha256
+          sha256sum sound.desktop sound.svg > desktop.sha256
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
+            --title "Sound $GITHUB_REF_NAME" sound-linux-* install.sh sound.desktop sound.svg desktop.sha256
