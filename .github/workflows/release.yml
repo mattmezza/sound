@@ -42,8 +42,28 @@ jobs:
           ARCH: ${{ matrix.arch }}
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends xvfb xauth xdotool x11-apps pulseaudio pulseaudio-utils
+          sudo apt-get install -y --no-install-recommends xvfb xauth xdotool x11-apps x11-utils pulseaudio pulseaudio-utils
           xvfb-run -a -s '-screen 0 1280x900x24' python3 tests/mixer.py "dist/sound-linux-$ARCH"
+      - name: Test EQ in a private PipeWire session
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          docker run --rm -i -v "$PWD:/src:ro" alpine:3.24 sh -es "$ARCH" <<'SH'
+            apk add --no-cache pipewire pipewire-pulse pipewire-tools wireplumber dbus \
+              pulseaudio-utils xvfb xdotool xwd xprop python3 su-exec
+            adduser -D soundcheck
+            su-exec soundcheck env HOME=/home/soundcheck DISPLAY=:77 SOUND_TEST_BACKEND=pipewire \
+              sh -ec '
+                Xvfb "$DISPLAY" -screen 0 1280x900x24 -nolisten tcp &
+                server=$!
+                trap "kill $server" EXIT
+                for attempt in 1 2 3 4 5; do
+                  if xdotool getdisplaygeometry >/dev/null 2>&1; then break; fi
+                  sleep 0.2
+                done
+                python3 /src/tests/mixer.py "$1"
+              ' soundcheck "/src/dist/sound-linux-$1"
+          SH
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: sound-linux-${{ matrix.arch }}
@@ -70,9 +90,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          cp install.sh assets/sound.desktop assets/sound.svg dist/
+          cp install.sh assets/sound.desktop assets/sound.svg assets/sound-eq.service dist/
           cd dist
           sha256sum -c sound-linux-x86_64.sha256 sound-linux-aarch64.sha256
-          sha256sum sound.desktop sound.svg > desktop.sha256
+          sha256sum sound.desktop sound.svg sound-eq.service > desktop.sha256
           gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes \
-            --title "Sound $GITHUB_REF_NAME" sound-linux-* install.sh sound.desktop sound.svg desktop.sha256
+            --title "Sound $GITHUB_REF_NAME" sound-linux-* install.sh sound.desktop sound.svg sound-eq.service desktop.sha256

@@ -1,4 +1,5 @@
 #include "ui.h"
+#include "eq.h"
 
 #include <errno.h>
 #include <math.h>
@@ -6,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -26,6 +28,9 @@ static const char help[] =
     "  sound playback|recording ID volume PERCENT | mute on|off|toggle\n"
     "  sound playback|recording ID move DEVICE | balance -100..100\n"
     "  sound profile CARD set NAME\n"
+    "  sound eq presets | restore\n"
+    "  sound eq output|input DEVICE status | on | off | preset NAME\n"
+    "  sound eq output|input DEVICE set GAIN80 GAIN250 GAIN500 GAIN1400 GAIN4000 GAIN8500\n"
     "\n"
     "Devices and cards accept names or IDs. Devices also accept @default.\n"
     "Tabs: playback, recording, output, input, profiles.\n"
@@ -112,7 +117,7 @@ json_item(Audio *audio, AudioKind kind, const AudioItem *item)
     fputs(",\"detail\":", stdout);
     json_string(item->detail);
     fputs(",\"target_id\":", stdout);
-    json_id(item->target);
+    json_id(audio_stream_target(audio, kind, item));
     fputs(",\"card_id\":", stdout);
     json_id(item->card);
     fputs(",\"selected\":", stdout);
@@ -477,9 +482,73 @@ launch_panel(const Config *config, const char *verb, const char *token)
     return status;
 }
 
+static int
+equalizer(int argc, char **argv)
+{
+    if (argc == 1 && !strcmp(argv[0], "presets")) {
+        for (size_t i = 0; i < EQ_PRESET_COUNT; i++) puts(eq_preset_names[i]);
+        return ferror(stdout) ? 1 : 0;
+    }
+    bool restore = argc == 1 && !strcmp(argv[0], "restore");
+    AudioKind kind = OUTPUT;
+    if (!restore && (argc < 3 || !config_tab(argv[0], &kind) || (kind != INPUT && kind != OUTPUT))) return 2;
+    Audio *audio = audio_open();
+    if (!audio) return error("Unable to initialize audio");
+    int status = 0;
+    char message[EQ_ERROR_SIZE] = "";
+    if (!wait_audio(audio)) { status = audio_failure(audio, "Audio server unavailable"); goto done; }
+    if (restore) { status = eq_restore(audio, message) ? 0 : error(message); goto done; }
+    const AudioItem *item = audio_resolve(audio, kind, argv[1]);
+    if (!item) { status = error("No such audio device"); goto done; }
+    if (!eq_pipewire(audio) || !eq_device(item)) {
+        status = error("Equalizer requires a mono or stereo device on PipeWire");
+        goto done;
+    }
+    Eq eq;
+    if (!eq_load(kind, item->name, &eq, message)) { status = error(message); goto done; }
+    if (argc == 3 && !strcmp(argv[2], "status")) {
+        fputs("{\"device\":", stdout);
+        json_string(item->name);
+        printf(",\"enabled\":%s,\"running\":%s,\"bands\":[", truth(eq.enabled),
+            truth(eq.enabled && eq_running(kind, item->name)));
+        for (size_t i = 0; i < EQ_BANDS; i++)
+            printf("%s{\"hz\":%d,\"gain_db\":%.1f}", i ? "," : "", eq_frequency[i], eq.gain[i] / 10.0);
+        puts("]}");
+        status = ferror(stdout) ? 1 : 0;
+        goto done;
+    }
+    bool toggle = argc == 3 && (!strcmp(argv[2], "on") || !strcmp(argv[2], "off"));
+    if (toggle) {
+        eq.enabled = !strcmp(argv[2], "on");
+    } else if (argc == 4 && !strcmp(argv[2], "preset")) {
+        size_t i = 0;
+        while (i < EQ_PRESET_COUNT && strcasecmp(argv[3], eq_preset_names[i])) i++;
+        if (i == EQ_PRESET_COUNT) { status = error("Unknown equalizer preset"); goto done; }
+        memcpy(eq.gain, eq_presets[i], sizeof(eq.gain));
+        eq.enabled = true;
+    } else if (argc == 3 + EQ_BANDS && !strcmp(argv[2], "set")) {
+        for (size_t i = 0; i < EQ_BANDS; i++) {
+            char *end;
+            double gain = strtod(argv[3 + i], &end);
+            if (end == argv[3 + i] || *end || !isfinite(gain) || fabs(gain) > 12) {
+                status = error("Equalizer gains must be between −12 and +12 dB");
+                goto done;
+            }
+            eq.gain[i] = (int)lround(gain * 10);
+        }
+        eq.enabled = true;
+    } else { status = 2; goto done; }
+    if (!eq_apply(kind, item, &eq, toggle, message)) status = error(message);
+done:
+    audio_close(audio);
+    return status;
+}
+
 int
 main(int argc, char **argv)
 {
+    if (argc == 4 && !strcmp(argv[1], "--eq-engine") && argv[2][0] == '/' && argv[3][0] == '/')
+        return eq_engine(argv[2], argv[3]);
     if (argc == 2 && !strcmp(argv[1], "--version")) { puts("sound " SOUND_VERSION); return 0; }
     if (argc == 2 && !strcmp(argv[1], "--help")) { fputs(help, stdout); return 0; }
     if (argc == 2 && !strcmp(argv[1], "--print-config")) {
@@ -489,10 +558,15 @@ main(int argc, char **argv)
     const char *path = NULL;
     int first = 1;
     if (argc > 2 && !strcmp(argv[1], "--config")) { path = argv[2]; first = 3; }
-    Config config;
-    if (!config_read(&config, path)) return 1;
     int count = argc - first;
     char **args = argv + first;
+    if (count && !strcmp(args[0], "eq")) {
+        int rc = equalizer(count - 1, args + 1);
+        if (rc == 2) fputs(help, stderr);
+        return rc;
+    }
+    Config config;
+    if (!config_read(&config, path)) return 1;
     if (count == 0) return mixer(&config, config.tab);
     if (count == 2 && !strcmp(args[0], "--tab") && config_tab(args[1], &config.tab))
         return mixer(&config, config.tab);

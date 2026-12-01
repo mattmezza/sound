@@ -437,6 +437,7 @@ cleanup:
     if (x.gc) XFreeGC(x.display, x.gc);
     if (x.window) XDestroyWindow(x.display, x.window);
     XCloseDisplay(x.display);
+    view_finish(&x.view);
     audio_close(audio);
     return status;
 }

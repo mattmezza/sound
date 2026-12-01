@@ -20,10 +20,21 @@ typedef struct {
     int64_t sample_at;
 } Meter;
 
+typedef struct {
+    uint32_t id, monitor;
+    char name[512], target[512];
+} Filter;
+
+typedef struct {
+    Filter *items;
+    size_t count;
+} FilterList;
+
 struct Audio {
     pa_mainloop *loop;
     pa_context *context;
     AudioList lists[AUDIO_KIND_COUNT], staging[AUDIO_KIND_COUNT];
+    FilterList filters[2], filter_staging[2];
     unsigned dirty, loading, loaded;
     uint64_t revision, failures;
     int pending, fd, timeout;
@@ -81,6 +92,50 @@ append(Audio *audio, AudioKind kind)
 }
 
 static void
+clear_filters(FilterList *list)
+{
+    free(list->items);
+    *list = (FilterList){0};
+}
+
+static bool
+filter_name(const char *name)
+{
+    return name && !strncmp(name, "sound.eq.", 9);
+}
+
+static bool
+filter_device(Audio *audio, AudioKind kind, uint32_t id, uint32_t monitor,
+    const char *name, pa_proplist *properties)
+{
+    if (!filter_name(name)) return false;
+    const char *target = pa_proplist_gets(properties, "sound.eq.target");
+    if (target && !strstr(name, ".monitor")) {
+        FilterList *list = &audio->filter_staging[kind - OUTPUT];
+        Filter *items = realloc(list->items, (list->count + 1) * sizeof(*items));
+        if (items) {
+            list->items = items;
+            Filter *filter = &items[list->count++];
+            filter->id = id;
+            filter->monitor = monitor;
+            copy(filter->name, sizeof(filter->name), name);
+            copy(filter->target, sizeof(filter->target), target);
+        }
+    }
+    return true;
+}
+
+static const Filter *
+find_filter(const Audio *audio, AudioKind kind, uint32_t id, const char *name)
+{
+    const FilterList *list = &audio->filters[kind - OUTPUT];
+    for (size_t i = 0; i < list->count; i++)
+        if (name ? !strcmp(name, list->items[i].name) : list->items[i].id == id)
+            return &list->items[i];
+    return NULL;
+}
+
+static void
 complete(Audio *audio, unsigned kind, bool success)
 {
     unsigned bit = 1u << kind;
@@ -90,6 +145,14 @@ complete(Audio *audio, unsigned kind, bool success)
             audio->lists[kind] = audio->staging[kind];
             audio->staging[kind] = (AudioList){0};
         } else clear_list(&audio->staging[kind]);
+    }
+    if (kind == OUTPUT || kind == INPUT) {
+        size_t i = kind - OUTPUT;
+        if (success) {
+            clear_filters(&audio->filters[i]);
+            audio->filters[i] = audio->filter_staging[i];
+            audio->filter_staging[i] = (FilterList){0};
+        } else clear_filters(&audio->filter_staging[i]);
     }
     audio->loading &= ~bit;
     audio->loaded |= bit;
@@ -160,12 +223,14 @@ sink_info(pa_context *context, const pa_sink_info *info, int end, void *data)
     (void)context;
     Audio *audio = data;
     if (end) { complete(audio, OUTPUT, end > 0); return; }
+    if (!info || filter_device(audio, OUTPUT, info->index, info->monitor_source, info->name, info->proplist)) return;
     AudioItem *item = append(audio, OUTPUT);
-    if (!item || !info) return;
+    if (!item) return;
     device_item(item, info->name, info->description, info->index, info->card,
         info->volume, info->channel_map, info->mute, info->state == PA_SINK_RUNNING,
         info->flags & PA_SINK_DECIBEL_VOLUME);
     item->monitor = info->monitor_source;
+    item->linked_device = pa_proplist_contains(info->proplist, "node.link-group");
     item->is_virtual = !(info->flags & PA_SINK_HARDWARE) && info->card == PA_INVALID_INDEX;
     if (info->active_port) {
         copy(item->selected, sizeof(item->selected), info->active_port->name);
@@ -185,8 +250,9 @@ source_info(pa_context *context, const pa_source_info *info, int end, void *data
     (void)context;
     Audio *audio = data;
     if (end) { complete(audio, INPUT, end > 0); return; }
+    if (!info || filter_device(audio, INPUT, info->index, PA_INVALID_INDEX, info->name, info->proplist)) return;
     AudioItem *item = append(audio, INPUT);
-    if (!item || !info) return;
+    if (!item) return;
     device_item(item, info->name, info->description, info->index, info->card,
         info->volume, info->channel_map, info->mute, info->state == PA_SOURCE_RUNNING,
         info->flags & PA_SOURCE_DECIBEL_VOLUME);
@@ -194,6 +260,7 @@ source_info(pa_context *context, const pa_source_info *info, int end, void *data
     item->is_virtual = !item->is_monitor && !(info->flags & PA_SOURCE_HARDWARE) &&
         info->card == PA_INVALID_INDEX;
     item->monitor = info->monitor_of_sink;
+    item->linked_device = pa_proplist_contains(info->proplist, "node.link-group");
     if (info->active_port) {
         copy(item->selected, sizeof(item->selected), info->active_port->name);
         copy(item->detail, sizeof(item->detail), info->active_port->description);
@@ -226,7 +293,8 @@ playback_info(pa_context *context, const pa_sink_input_info *info, int end, void
 {
     Audio *audio = data;
     if (end) { complete(audio, PLAYBACK, end > 0); return; }
-    if (!info || info->client == pa_context_get_index(context)) return;
+    if (!info || info->client == pa_context_get_index(context) ||
+        filter_name(pa_proplist_gets(info->proplist, "node.name"))) return;
     AudioItem *item = append(audio, PLAYBACK);
     if (item) stream_item(item, info->proplist, info->name, info->index, info->sink, info->client,
         info->volume, info->channel_map, info->mute, !info->corked, info->has_volume,
@@ -245,7 +313,8 @@ recording_info(pa_context *context, const pa_source_output_info *info, int end, 
 {
     Audio *audio = data;
     if (end) { complete(audio, RECORDING, end > 0); return; }
-    if (!info || info->client == pa_context_get_index(context) || meter_stream(info->proplist)) return;
+    if (!info || info->client == pa_context_get_index(context) || meter_stream(info->proplist) ||
+        filter_name(pa_proplist_gets(info->proplist, "node.name"))) return;
     AudioItem *item = append(audio, RECORDING);
     if (item) stream_item(item, info->proplist, info->name, info->index, info->source, info->client,
         info->volume, info->channel_map, info->mute, !info->corked, info->has_volume,
@@ -367,6 +436,10 @@ disconnect(Audio *audio)
         clear_list(&audio->lists[i]);
         clear_list(&audio->staging[i]);
     }
+    for (size_t i = 0; i < 2; i++) {
+        clear_filters(&audio->filters[i]);
+        clear_filters(&audio->filter_staging[i]);
+    }
     audio->dirty = audio->loading = audio->loaded = 0;
     audio->pending = 0;
     audio->output[0] = audio->input[0] = audio->server[0] = 0;
@@ -457,7 +530,10 @@ uint64_t audio_failures(const Audio *audio) { return audio->failures; }
 const char *
 audio_default(const Audio *audio, AudioKind kind)
 {
-    return kind == OUTPUT ? audio->output : kind == INPUT ? audio->input : "";
+    if (kind != OUTPUT && kind != INPUT) return "";
+    const char *name = kind == OUTPUT ? audio->output : audio->input;
+    const Filter *filter = find_filter(audio, kind, 0, name);
+    return filter ? filter->target : name;
 }
 
 const AudioItem *
@@ -487,14 +563,26 @@ audio_resolve(const Audio *audio, AudioKind kind, const char *selector)
     return audio_find(audio, kind, (uint32_t)id);
 }
 
+uint32_t
+audio_stream_target(const Audio *audio, AudioKind kind, const AudioItem *item)
+{
+    if (kind != PLAYBACK && kind != RECORDING) return item->target;
+    AudioKind device = kind == PLAYBACK ? OUTPUT : INPUT;
+    const Filter *filter = find_filter(audio, device, item->target, NULL);
+    if (!filter) return item->target;
+    const AudioItem *target = audio_resolve(audio, device, filter->target);
+    return target ? target->id : PA_INVALID_INDEX;
+}
+
 size_t
 audio_usage(const Audio *audio, AudioKind kind, uint32_t id)
 {
-    const AudioList *list = audio_list(audio, kind == OUTPUT ? PLAYBACK : RECORDING);
+    AudioKind stream = kind == OUTPUT ? PLAYBACK : RECORDING;
+    const AudioList *list = audio_list(audio, stream);
     size_t count = 0;
     for (size_t i = 0; i < list->count; i++) {
         const AudioItem *item = &list->items[i];
-        if (item->target == id && item->running) count++;
+        if (item->running && audio_stream_target(audio, stream, item) == id) count++;
     }
     return count;
 }
@@ -654,16 +742,28 @@ audio_meter(Audio *audio, AudioKind kind, const AudioItem *item)
 {
     if (!item || audio_state(audio) != AUDIO_READY) return;
     uint32_t source = PA_INVALID_INDEX;
+    char monitor[520];
+    const char *input_name = NULL;
     if (kind == OUTPUT) source = item->monitor;
     if (kind == INPUT) source = item->id;
     if (kind == PLAYBACK) {
-        const AudioItem *sink = audio_find(audio, OUTPUT, item->target);
-        if (sink) source = sink->monitor;
+        const Filter *filter = find_filter(audio, OUTPUT, item->target, NULL);
+        if (filter) {
+            source = filter->monitor;
+            snprintf(monitor, sizeof(monitor), "%s.monitor", filter->name);
+            input_name = monitor;
+        } else {
+            const AudioItem *sink = audio_find(audio, OUTPUT, item->target);
+            if (sink) source = sink->monitor;
+        }
     }
-    if (kind == RECORDING) source = item->target;
+    if (kind == RECORDING) source = audio_stream_target(audio, kind, item);
     if (source == PA_INVALID_INDEX) return;
-    const AudioItem *input = audio_find(audio, INPUT, source);
-    if (!input) return;
+    if (!input_name) {
+        const AudioItem *input = audio_find(audio, INPUT, source);
+        if (!input) return;
+        input_name = input->name;
+    }
 
     Meter *free_slot = NULL;
     for (size_t i = 0; i < MAX_METERS; i++) {
@@ -686,7 +786,7 @@ audio_meter(Audio *audio, AudioKind kind, const AudioItem *item)
     pa_stream_set_read_callback(stream, meter_read, free_slot);
     pa_buffer_attr attributes = {.maxlength = UINT32_MAX, .fragsize = sizeof(float)};
     if ((kind == PLAYBACK && pa_stream_set_monitor_stream(stream, item->id) < 0) ||
-        pa_stream_connect_record(stream, input->name, &attributes,
+        pa_stream_connect_record(stream, input_name, &attributes,
             PA_STREAM_PEAK_DETECT | PA_STREAM_DONT_MOVE | PA_STREAM_ADJUST_LATENCY |
                 (kind == INPUT ? 0 : PA_STREAM_DONT_INHIBIT_AUTO_SUSPEND)) < 0)
         meter_close(free_slot);

@@ -34,16 +34,17 @@ pending=
 trap 'if [ -n "$pending" ]; then rm -f "$pending"; fi; rm -rf "$work"' EXIT
 base=$base/download/$version
 asset=sound-linux-$arch
-for file in "$asset" "$asset.sha256" sound.desktop sound.svg desktop.sha256; do
+for file in "$asset" "$asset.sha256" sound.desktop sound.svg sound-eq.service desktop.sha256; do
     curl -fsSL --retry 3 "$base/$file" -o "$work/$file"
 done
 (cd "$work" && sha256sum -c "$asset.sha256" desktop.sha256)
-mkdir -p "$prefix/bin" "$config" "$data/applications" "$data/icons/hicolor/scalable/apps"
+mkdir -p "$prefix/bin" "$config" "$data/applications" "$data/icons/hicolor/scalable/apps" "$data/systemd/user"
 pending=$(mktemp "$prefix/bin/.sound.XXXXXX")
 install -m 755 "$work/$asset" "$pending"
 test "$("$pending" --version)" = "sound ${version#v}"
 install -m 644 "$work/sound.desktop" "$data/applications/sound.desktop"
 install -m 644 "$work/sound.svg" "$data/icons/hicolor/scalable/apps/sound.svg"
+install -m 644 "$work/sound-eq.service" "$data/systemd/user/sound-eq.service"
 if [ ! -e "$config/config.ini" ] && [ ! -L "$config/config.ini" ]; then
     "$pending" --print-config > "$work/config.ini"
     (set -C; umask 022; cat "$work/config.ini" > "$config/config.ini") || test -e "$config/config.ini"

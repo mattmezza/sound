@@ -61,7 +61,8 @@ check: all
 
 install: all
 	install -d "$(DESTDIR)$(BINDIR)" "$(DESTDIR)$(DATADIR)/sound" \
-		"$(DESTDIR)$(DATADIR)/applications" "$(DESTDIR)$(DATADIR)/icons/hicolor/scalable/apps"
+		"$(DESTDIR)$(DATADIR)/applications" "$(DESTDIR)$(DATADIR)/icons/hicolor/scalable/apps" \
+		"$(DESTDIR)$(DATADIR)/systemd/user"
 	install -m 755 "$(BUILD)/sound" "$(DESTDIR)$(BINDIR)/sound"
 	install -m 644 config.ini LICENSE assets/*-LICENSE "$(DESTDIR)$(DATADIR)/sound/"
 	install -m 644 vendor/cui/LICENSE "$(DESTDIR)$(DATADIR)/sound/CUI-LICENSE"
@@ -70,6 +71,7 @@ install: all
 	install -m 644 vendor/cui/third_party/unicode/17.0.0/LICENSE.txt "$(DESTDIR)$(DATADIR)/sound/UNICODE-LICENSE"
 	install -m 644 assets/sound.desktop "$(DESTDIR)$(DATADIR)/applications/sound.desktop"
 	install -m 644 assets/sound.svg "$(DESTDIR)$(DATADIR)/icons/hicolor/scalable/apps/sound.svg"
+	install -m 644 assets/sound-eq.service "$(DESTDIR)$(DATADIR)/systemd/user/sound-eq.service"
 
 clean:
 	rm -rf "$(BUILD)"

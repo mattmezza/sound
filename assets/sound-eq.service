@@ -1,0 +1,14 @@
+[Unit]
+Description=Restore Sound equalizers
+After=pipewire.service pipewire-pulse.service wireplumber.service
+Wants=pipewire-pulse.service wireplumber.service
+PartOf=pipewire.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/env sound eq restore
+
+[Install]
+WantedBy=pipewire.service

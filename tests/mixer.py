@@ -62,7 +62,7 @@ def process(args, env, log, **kwargs):
 
 def server(stack, root, env):
     socket = root / "pulse" / "native"
-    socket.parent.mkdir()
+    socket.parent.mkdir(exist_ok=True)
     env["PULSE_SERVER"] = f"unix:{socket}"
     env["XDG_RUNTIME_DIR"] = str(root)
     env["XDG_CONFIG_HOME"] = str(root / "config")
@@ -73,6 +73,7 @@ def server(stack, root, env):
     env["PIPEWIRE_REMOTE"] = "pipewire-0"
     env["GIO_USE_VFS"] = "local"
     env["GVFS_DISABLE_FUSE"] = "1"
+    backend = None
     if os.environ.get("SOUND_TEST_BACKEND") != "pipewire" and shutil.which("pulseaudio"):
         stack.enter_context(process(
             ["pulseaudio", "-n", "--daemonize=no", "--use-pid-file=no",
@@ -82,12 +83,12 @@ def server(stack, root, env):
         ))
     else:
         config = root / "config" / "wireplumber" / "wireplumber.conf.d"
-        config.mkdir(parents=True)
+        config.mkdir(parents=True, exist_ok=True)
         (config / "00-sound-test.conf").write_text(
             "wireplumber.profiles = { main = { hardware.audio = disabled "
             "hardware.bluetooth = disabled hardware.video-capture = disabled } }\n"
         )
-        stack.enter_context(process(["pipewire"], env, root / "pipewire.log"))
+        backend = stack.enter_context(process(["pipewire"], env, root / "pipewire.log"))
         await_result(lambda: (root / "pipewire-0").is_socket(), "private PipeWire socket")
         bus = root / "session.conf"
         bus.write_text(
@@ -106,6 +107,7 @@ def server(stack, root, env):
         lambda: socket.is_socket() and command("pactl", "info", env=env, check=False).returncode == 0,
         "private Pulse socket",
     )
+    return backend
 
 
 def sink(env, name, label):
@@ -150,15 +152,180 @@ def snapshot(window, target, env):
     return data
 
 
+def graph(env):
+    objects = json.loads(command("pw-dump", env=env).stdout)
+    nodes = {
+        row["id"]: row["info"]["props"]["node.name"]
+        for row in objects
+        if row["type"].endswith(":Node") and "node.name" in row["info"]["props"]
+    }
+    return {
+        (nodes.get(row["info"]["output-node-id"]), nodes.get(row["info"]["input-node-id"]))
+        for row in objects if row["type"].endswith(":Link")
+    }
+
+
+def has_link(env, source, target):
+    return any(a and b and a.startswith(source) and b.startswith(target) for a, b in graph(env))
+
+
+def eq(env, direction, device, *args):
+    return command(BINARY, "eq", direction, device, *args, env=env).stdout
+
+
+def eq_status(env, direction, device):
+    return json.loads(eq(env, direction, device, "status"))
+
+
+def rms(file):
+    time.sleep(0.25)
+    start = file.stat().st_size
+    await_result(lambda: file.stat().st_size > start + 13500, "audio samples")
+    with file.open("rb") as stream:
+        stream.seek(-12000, os.SEEK_END)
+        frames = struct.unpack("<6000h", stream.read(12000))
+    return math.sqrt(sum(x * x for x in frames) / len(frames))
+
+
+def eq_test(env, root, speakers_module, playback_id):
+    assert command(BINARY, "eq", "presets", env=env).stdout.splitlines() == ["Flat", "Bass", "Warm", "Voice", "Bright"]
+    command(BINARY, "output", "sound_speakers", "volume", 100, env=env)
+    command(BINARY, "playback", playback_id, "volume", 100, env=env)
+    speakers = find(read_status(env), "output", "sound_speakers")["id"]
+    capture = root / "output.wav"
+    with process(
+        ["pw-cat", "--record", "--target", "0", "--latency", "20ms", "--channels", "1",
+         "--format", "s16", "--properties", '{"node.name":"sound-tap"}', str(capture)],
+        env, root / "output-tap.log",
+    ):
+        await_result(lambda: "sound-tap:input_MONO" in command("pw-link", "-i", env=env).stdout,
+                     "unconnected output tap")
+        command("pw-link", "sound_speakers:monitor_FL", "sound-tap:input_MONO", env=env)
+        flat = rms(capture)
+        assert flat > 1000, flat
+
+        assert not eq_status(env, "output", "sound_speakers")["enabled"]
+        eq(env, "output", "sound_speakers", "set", 0, 0, -12, 0, 0, 0)
+        await_result(lambda: has_link(env, "Music player", "sound.eq.out-"), "playing stream through output EQ")
+        cut = rms(capture)
+        assert 0.15 < cut / flat < 0.45, (flat, cut)
+        data = read_status(env)
+        assert data["default_output"] == "sound_speakers"
+        assert len(data["output"]) == 2 and not any("sound.eq." in row["name"] for row in data["input"])
+        assert find(data, "playback", "Evening mix")["target_id"] == speakers
+        eq(env, "output", "sound_speakers", "preset", "Flat")
+        assert 0.85 < rms(capture) / flat < 1.15, "live band update"
+        assert not eq_status(env, "output", "sound_headphones")["enabled"]
+
+        command(BINARY, "playback", playback_id, "move", "sound_headphones", env=env)
+        await_result(lambda: has_link(env, "Music player", "sound_headphones"), "move off equalized output")
+        command(BINARY, "playback", playback_id, "move", "sound_speakers", env=env)
+        await_result(lambda: has_link(env, "Music player", "sound.eq.out-"), "move to equalized output")
+        eq(env, "output", "sound_speakers", "off")
+        await_result(lambda: has_link(env, "Music player", "sound_speakers"), "output bypass")
+        assert not eq_status(env, "output", "sound_speakers")["running"]
+
+    # A native mono source has the same graph shape as a hardware microphone.
+    command("pw-cli", "create-node", "adapter",
+            '{ factory.name = support.null-audio-sink node.name = sound_mono '
+            'node.description = "Test mic" media.class = Audio/Source/Virtual object.linger = true '
+            'audio.channels = 1 audio.position = [ MONO ] '
+            'adapter.auto-port-config = { mode = dsp monitor = true position = preserve } }', env=env)
+    await_result(lambda: find(read_status(env), "input", "sound_mono"), "mono input")
+    command("pw-link", "sound_speakers:monitor_FL", "sound_mono:input_MONO", env=env)
+    capture = root / "input.raw"
+    with capture.open("wb") as samples, process(
+        ["parec", "--device=sound_mono", "--raw", "--format=s16le", "--rate=48000", "--channels=1",
+         "--latency-msec=25", "--stream-name=EQ test"], env, root / "input-tap.log", stdout=samples,
+    ):
+        flat = rms(capture)
+        assert flat > 1000, flat
+        eq(env, "input", "sound_mono", "set", 0, 0, -12, 0, 0, 0)
+        await_result(lambda: has_link(env, "sound.eq.in-", "parec"), "open recorder through input EQ")
+        cut = rms(capture)
+        assert 0.15 < cut / flat < 0.45, (flat, cut)
+        rows = read_status(env)
+        microphone = find(rows, "input", "sound_mono")["id"]
+        assert find(rows, "recording", "EQ test")["target_id"] == microphone, rows["recording"]
+        eq(env, "input", "sound_mono", "off")
+        await_result(lambda: has_link(env, "sound_mono", "parec"), "input bypass")
+        assert 0.85 < rms(capture) / flat < 1.15, "input bypass level"
+        assert eq_status(env, "input", "sound_mono")["bands"][2]["gain_db"] == -12
+
+    with process([BINARY, "--tab", "output"], env, root / "eq-ui.log") as ui:
+        window = await_result(lambda: select_window(env), "EQ user interface")
+        command("xdotool", "windowfocus", window, env=env)
+        time.sleep(0.25)
+        click(window, 632, 203, env)
+        click(window, 548, 202, env)
+        click(window, 152, 240, env)  # Bass
+        click(window, 643, 201, env)  # Enable EQ
+        await_result(lambda: eq_status(env, "output", "sound_speakers")["running"], "GUI enabled EQ")
+        assert eq_status(env, "output", "sound_speakers")["bands"][0]["gain_db"] == 6
+        click(window, 440, 336, env)
+        await_result(lambda: eq_status(env, "output", "sound_speakers")["bands"][2]["gain_db"] > 0,
+                     "live EQ gain from the slider")
+        time.sleep(0.25)
+        snapshot(window, "equalizer.png", env)
+        click(window, 653, 200, env)
+        await_result(lambda: not eq_status(env, "output", "sound_speakers")["enabled"], "GUI bypass")
+        click(window, 643, 201, env)
+        await_result(lambda: eq_status(env, "output", "sound_speakers")["running"], "GUI re-enabled EQ")
+        command("xdotool", "key", "ctrl+w", env=env)
+        assert ui.wait(4) == 0
+    assert has_link(env, "Music player", "sound.eq.out-"), "EQ stopped with the GUI"
+    command("pactl", "unload-module", speakers_module, env=env)
+    await_result(lambda: not has_link(env, "sound.eq.out-", "sound_speakers"), "detached EQ route")
+    sink(env, "sound_speakers", "Speakers")
+    await_result(lambda: has_link(env, "sound.eq.out-", "sound_speakers"), "EQ reconnect by device name")
+
+
+def launch_test(env, root, executable):
+    settings = root / "config" / "launch"
+    settings.mkdir()
+    (settings / "config.ini").write_text(
+        f"[workflow Sound controls]\ncommand={BINARY} launch\nmenu=true\n"
+    )
+    with process([executable], env, root / "launch.log") as launcher:
+        def palette():
+            return command("xdotool", "search", "--onlyvisible", "--name", "^Launch$",
+                           env=env, check=False).stdout.strip()
+
+        window = await_result(palette, "Launch palette")
+
+        def choose(text):
+            command("xdotool", "type", text, env=env)
+            command("xdotool", "key", "Return", env=env)
+            time.sleep(0.18)
+            assert palette() == window and launcher.poll() is None
+
+        choose("Sound controls")
+        choose("Switch output")
+        choose("Headphones")
+        assert read_status(env)["default_output"] == "sound_headphones"
+        command("xdotool", "key", "Escape", env=env)
+        choose("Switch output")
+        choose("Speakers")
+        assert read_status(env)["default_output"] == "sound_speakers"
+        command("xdotool", "key", "Escape", env=env)
+        command("xdotool", "type", "Open mixer", env=env)
+        command("xdotool", "key", "Return", env=env)
+        assert launcher.wait(4) == 0
+        mixer = await_result(lambda: select_window(env), "mixer opened from Launch")
+        command("xdotool", "windowfocus", mixer, "key", "ctrl+w", env=env)
+        await_result(lambda: not select_window(env), "mixer closed")
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="sound-check-") as directory, contextlib.ExitStack() as stack:
         root = Path(directory)
         env = os.environ.copy()
-        server(stack, root, env)
+        audio_session = stack.enter_context(contextlib.ExitStack())
+        backend = server(audio_session, root, env)
         settings = Path(env["XDG_CONFIG_HOME"]) / "sound"
         settings.mkdir(parents=True)
         (settings / "config.ini").write_text("[audio]\nshow_virtual = true\n")
-        sink(env, "sound_speakers", "Speakers")
+        speakers_module = sink(env, "sound_speakers", "Speakers")
         sink(env, "sound_headphones", "Headphones")
         command("pactl", "set-default-sink", "sound_speakers", env=env)
         command(
@@ -176,12 +343,14 @@ def main():
         assert command(BINARY, "output", "@default", "volume", "140%", env=env, check=False).returncode != 0
 
         command(BINARY, "output", "@default", "volume", "42%", env=env)
-        assert abs(find(read_status(env), "output", "sound_speakers")["volume_percent"] - 42) < 1
+        await_result(lambda: abs(find(read_status(env), "output", "sound_speakers")["volume_percent"] - 42) < 1,
+                     "initial volume update")
         command(BINARY, "output", "@default", "mute", "on", env=env)
         assert find(read_status(env), "output", "sound_speakers")["muted"]
         command(BINARY, "output", "@default", "mute", "off", env=env)
         command(BINARY, "output", "@default", "balance", "-40", env=env)
-        assert abs(find(read_status(env), "output", "sound_speakers")["balance"] + 40) < 1
+        await_result(lambda: abs(find(read_status(env), "output", "sound_speakers")["balance"] + 40) < 1,
+                     "initial balance update")
         command(BINARY, "output", "@default", "balance", "0", env=env)
 
         with process([BINARY, "watch", "--json"], env, root / "watch.log",
@@ -200,7 +369,7 @@ def main():
              "--stream-name=Evening mix", str(tone)], env, root / "playback.log"
         ))
         stream = await_result(
-            lambda: next(iter(read_status(env)["playback"]), None), "playback stream"
+            lambda: find(read_status(env), "playback", "Evening mix"), "playback stream"
         )
         peak = json.loads(command(BINARY, "input", "@default", "test", "2", env=env).stdout)
         assert peak["peak"] > 0 and peak["peak_dbfs"] < 0, peak
@@ -231,7 +400,11 @@ def main():
         recorder.wait(4)
 
         with process([BINARY, "--tab", "playback"], env, root / "mixer.log") as ui:
-            window = await_result(lambda: select_window(env), "Sound X11 window")
+            def mixer_window():
+                assert ui.poll() is None, (root / "mixer.log").read_text()
+                return select_window(env)
+
+            window = await_result(mixer_window, "Sound X11 window")
             properties = command("xprop", "-id", window, "WM_CLASS", "_NET_WM_WINDOW_TYPE", env=env).stdout
             assert '"sound", "Sound"' in properties and "_NET_WM_WINDOW_TYPE_DIALOG" in properties, properties
             geometry = command("xdotool", "getwindowgeometry", "--shell", window, env=env).stdout
@@ -305,6 +478,20 @@ def main():
             assert ui.wait(4) == 0, (root / "mixer.log").read_text()
 
         assert playback.poll() is None, (root / "playback.log").read_text()
+        if os.environ.get("SOUND_TEST_LAUNCH"):
+            launch_test(env, root, os.environ["SOUND_TEST_LAUNCH"])
+        if backend:
+            eq_test(env, root, speakers_module, stream["id"])
+            levels = eq_status(env, "output", "sound_speakers")["bands"]
+            audio_session.close()
+            server(stack, root, env)
+            command(BINARY, "eq", "restore", env=env)
+            sink(env, "sound_speakers", "Speakers")
+            restored = eq_status(env, "output", "sound_speakers")
+            assert restored["running"] and restored["bands"] == levels, restored
+            eq(env, "output", "sound_speakers", "off")
+        else:
+            assert command(BINARY, "eq", "output", "@default", "on", env=env, check=False).returncode == 1
         print(f"Sound verified with {state['server']}")
 
 

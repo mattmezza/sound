@@ -17,7 +17,7 @@ typedef struct {
 typedef struct {
     uint32_t id, target, card, monitor, client;
     char name[512], label[256], detail[256], selected[256];
-    bool muted, running, has_volume, writable, decibels, is_monitor, is_virtual;
+    bool muted, running, has_volume, writable, decibels, is_monitor, is_virtual, linked_device;
     Availability availability;
     pa_cvolume volume;
     pa_channel_map channels;
@@ -47,6 +47,7 @@ uint64_t audio_revision(const Audio *);
 const AudioList *audio_list(const Audio *, AudioKind);
 const AudioItem *audio_find(const Audio *, AudioKind, uint32_t id);
 const AudioItem *audio_resolve(const Audio *, AudioKind, const char *selector);
+uint32_t audio_stream_target(const Audio *, AudioKind, const AudioItem *);
 size_t audio_usage(const Audio *, AudioKind, uint32_t id);
 float audio_volume(const AudioItem *);
 double audio_decibels(const AudioItem *);

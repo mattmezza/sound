@@ -1,8 +1,11 @@
 #include "ui.h"
 
+#include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 extern const unsigned char sound_icons[];
 enum Icon { SPEAKER, MUTED_SPEAKER, MIC, PLAY, CARD, CHECK, BACK, NEXT, SETTINGS, ICON_COUNT };
@@ -88,7 +91,8 @@ view_key(View *view, cui_key key, unsigned modifiers)
         return true;
     }
     if (key == CUI_KEY_ESCAPE && view->page != MIXER) {
-        view->page = view->page == PORT ? DEVICE : MIXER;
+        view->page = (view->page == PORT || view->page == EQUALIZER) ? DEVICE : MIXER;
+        view->detail_scroll = (cui_scroll_state){0};
         view->testing = PA_INVALID_INDEX;
         cui_invalidate(view->ui);
         return true;
@@ -203,6 +207,83 @@ mutate(View *view, AudioKind kind, const AudioItem *item, AudioAction action, do
     const char *message = audio_error(view->audio);
     notice(view, *message ? message : "Audio action unavailable");
     return false;
+}
+
+static void
+eq_start(View *view)
+{
+    view->eq_due = 0;
+    int pipefd[2];
+    if (pipe(pipefd) < 0) { notice(view, "Could not start the equalizer"); return; }
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(pipefd[0]);
+        if (dup2(pipefd[1], STDERR_FILENO) < 0) _exit(126);
+        close(pipefd[1]);
+        char gain[EQ_BANDS][12];
+        const char *args[6 + EQ_BANDS] = {"sound", "eq", audio_kind_name(view->eq_kind), view->eq_name,
+            view->eq.enabled ? "set" : "off"};
+        if (view->eq.enabled) {
+            for (size_t i = 0; i < EQ_BANDS; i++) {
+                snprintf(gain[i], sizeof(gain[i]), "%.1f", view->eq.gain[i] / 10.0);
+                args[5 + i] = gain[i];
+            }
+        }
+        execv("/proc/self/exe", (char *const *)args);
+        _exit(127);
+    }
+    close(pipefd[1]);
+    if (pid < 0) {
+        close(pipefd[0]);
+        notice(view, "Could not start the equalizer");
+        return;
+    }
+    view->eq_pid = pid;
+    view->eq_pipe = pipefd[0];
+}
+
+static void
+eq_reap(View *view, bool wait)
+{
+    if (!view->eq_pid) return;
+    int status;
+    pid_t result;
+    do { result = waitpid(view->eq_pid, &status, wait ? 0 : WNOHANG); } while (result < 0 && errno == EINTR);
+    if (!result) return;
+    char message[EQ_ERROR_SIZE] = "";
+    ssize_t length = read(view->eq_pipe, message, sizeof(message) - 1);
+    close(view->eq_pipe);
+    view->eq_pid = 0;
+    if (result > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0) return;
+    if (length > 0) message[strcspn(message, "\n")] = 0;
+    notice(view, *message ? message : "Could not update the equalizer");
+    eq_load(view->eq_kind, view->eq_name, &view->eq, message);
+    view->eq_due = 0;
+}
+
+void
+view_finish(View *view)
+{
+    eq_reap(view, true);
+    if (view->eq_due) {
+        eq_start(view);
+        eq_reap(view, true);
+    }
+}
+
+static void
+open_equalizer(View *view, const AudioItem *item)
+{
+    if (view->eq_pid || view->eq_due) {
+        notice(view, "Finishing the previous equalizer change");
+        return;
+    }
+    char message[EQ_ERROR_SIZE];
+    if (!eq_load(view->tab, item->name, &view->eq, message)) { notice(view, message); return; }
+    view->eq_kind = view->tab;
+    snprintf(view->eq_name, sizeof(view->eq_name), "%s", item->name);
+    view->testing = PA_INVALID_INDEX;
+    page(view, EQUALIZER, item);
 }
 
 static float
@@ -408,7 +489,8 @@ row(View *view, const AudioItem *item, float width, bool onscreen)
                 char subtitle[600];
                 const char *detail = item->detail;
                 if (!device && !card) {
-                    const AudioItem *target = audio_find(view->audio, view->tab == PLAYBACK ? OUTPUT : INPUT, item->target);
+                    const AudioItem *target = audio_find(view->audio, view->tab == PLAYBACK ? OUTPUT : INPUT,
+                        audio_stream_target(view->audio, view->tab, item));
                     const char *route = target ? target->label : "No device routed";
                     if (*item->detail) {
                         snprintf(subtitle, sizeof(subtitle), "%s · %s", item->detail, route);
@@ -554,7 +636,8 @@ choices(View *view, const AudioItem *item, float width, float height)
         Availability availability = route ? target->availability : option->availability;
         const char *name = route ? target->name : option->name;
         const char *label = route ? target->label : option->label;
-        bool selected = route ? target->id == item->target : !strcmp(item->selected, name);
+        bool selected = route ? target->id == audio_stream_target(view->audio, view->tab, item) :
+            !strcmp(item->selected, name);
         const char *extra = availability == UNAVAILABLE ? "Unavailable" :
             route && is_default(view, direction, target) ? "Default" : "";
         char key[544];
@@ -588,6 +671,9 @@ device_details(View *view, const AudioItem *item, float width, float height)
         if (box(view, 0, (cui_box){.width = -1, .row = true, .align_y = CUI_ALIGN_CENTER, .gap = px(view, 8)})) {
             ellipsize(view, "device-description", *item->detail ? item->detail : item->label,
                 view->config->font_size, t->text, true);
+            if (eq_pipewire(view->audio) && eq_device(item) &&
+                button(view, "equalizer", "Equalizer...", false, false, 0))
+                open_equalizer(view, item);
             if (mute_button(view, item)) mutate(view, view->tab, item, SET_MUTE, !item->muted, NULL);
             if (is_default(view, view->tab, item)) pill(view, "Default", t->accent);
             else if (button(view, "set-default", "Make default", true, item->availability == UNAVAILABLE, 0))
@@ -645,6 +731,78 @@ device_details(View *view, const AudioItem *item, float width, float height)
 }
 
 static void
+equalizer_page(View *view, const AudioItem *item, float width, float height)
+{
+    cui_theme *t = &view->theme;
+    float padding = px(view, 16);
+    cui_scroll_options options = scroll_options(view, width, height, px(view, 286));
+    if (options.hide_scrollbars) options.content_width = width;
+    float inner = options.content_width - 2 * padding - 2;
+    cui_id control = id(view, "equalizer-scroll");
+    cui_theme scroll_theme = *t;
+    scroll_theme.surface = scroll_theme.background;
+    if (!cui_scrollable_begin(view->ui, control, &scroll_theme, &view->detail_scroll, options)) return;
+    if (box(view, 0, (cui_box){.width = options.content_width, .padding = padding, .gap = px(view, 8),
+        .background = t->surface, .border = t->border, .border_width = 1, .radius = t->radius})) {
+        if (box(view, 0, (cui_box){.row = true, .width = -1, .align_y = CUI_ALIGN_CENTER, .gap = px(view, 8)})) {
+            if (box(view, 0, (cui_box){.width = -1, .height = px(view, 20)})) {
+                ellipsize(view, "device-name", item->label, view->config->font_size, t->text, true);
+                end(view);
+            }
+            if (view->eq_pid || view->eq_due) text(view, "Applying…", 12, t->muted, false, false);
+            else pill(view, view->eq.enabled ? "Enabled" : "Bypassed", view->eq.enabled ? view->signal : t->muted);
+            if (button(view, "eq-toggle", view->eq.enabled ? "Bypass" : "Enable EQ", true, false, 0)) {
+                view->eq.enabled = !view->eq.enabled;
+                view->eq_due = monotonic_ms();
+                cui_invalidate(view->ui);
+            }
+            end(view);
+        }
+        if (box(view, 0, (cui_box){.row = true, .width = -1, .align_y = CUI_ALIGN_CENTER, .gap = px(view, 5)})) {
+            text(view, "Preset", 12, t->muted, false, false);
+            spacer(view, px(view, 3), 0);
+            for (size_t i = 0; i < EQ_PRESET_COUNT; i++) {
+                const char *name = eq_preset_names[i];
+                bool selected = !memcmp(view->eq.gain, eq_presets[i], sizeof(view->eq.gain));
+                if (button(view, name, name, selected, false, 0) && !selected) {
+                    memcpy(view->eq.gain, eq_presets[i], sizeof(view->eq.gain));
+                    if (view->eq.enabled) view->eq_due = monotonic_ms();
+                    cui_invalidate(view->ui);
+                }
+            }
+            end(view);
+        }
+        for (size_t i = 0; i < EQ_BANDS; i++) {
+            char freq[20], key[20], gain[20];
+            snprintf(freq, sizeof(freq), "%d Hz", eq_frequency[i]);
+            snprintf(key, sizeof(key), "eq-band-%zu", i);
+            if (!box(view, 0, (cui_box){.row = true, .width = -1, .height = px(view, 23),
+                .align_y = CUI_ALIGN_CENTER, .gap = px(view, 10)})) continue;
+            if (box(view, 0, (cui_box){.width = px(view, 63)})) {
+                text(view, freq, 12, t->muted, true, false);
+                end(view);
+            }
+            float value = view->eq.gain[i] / 10.0f;
+            if (slider(view, key, freq, fmaxf(px(view, 100), inner - px(view, 145)), &value,
+                -12, 12, false, !view->eq.enabled)) {
+                view->eq.gain[i] = (int)lroundf(value * 10);
+                if (view->eq.enabled) view->eq_due = monotonic_ms() + 85;
+                cui_invalidate(view->ui);
+            }
+            if (box(view, 0, (cui_box){.row = true, .width = px(view, 62), .align_x = CUI_ALIGN_END})) {
+                if (value) snprintf(gain, sizeof(gain), "%+.1f dB", value);
+                else snprintf(gain, sizeof(gain), "0.0 dB");
+                text(view, gain, 12, t->text, true, false);
+                end(view);
+            }
+            end(view);
+        }
+        end(view);
+    }
+    cui_scrollable_end_ex(view->ui, control, &scroll_theme, &view->detail_scroll, options);
+}
+
+static void
 header(View *view, float width, float dt)
 {
     cui_theme *t = &view->theme;
@@ -695,7 +853,9 @@ view_frame(View *view, float width, float height, double elapsed, float dt)
 {
     cui_theme *t = &view->theme;
     float padding = px(view, 22), content_width = width - 2 * padding;
-    view->needs_meter_tick = false;
+    eq_reap(view, false);
+    if (view->eq_due && !view->eq_pid && view->eq_due <= monotonic_ms()) eq_start(view);
+    view->needs_meter_tick = view->eq_pid || view->eq_due;
     if (!cui_begin_frame(view->ui, width, height, elapsed)) return (cui_draw_list){0};
     if (audio_failures(view->audio) != view->failures) {
         view->failures = audio_failures(view->audio);
@@ -723,7 +883,8 @@ view_frame(View *view, float width, float height, double elapsed, float dt)
                 if (view->page != MIXER) {
                     if (button(view, "back", "Back", false, false, 0)) view_key(view, CUI_KEY_ESCAPE, 0);
                     const char *title = view->page == ROUTE ? "Move stream" : view->page == PORT ?
-                        "Choose port" : view->page == CARD_PROFILE ? "Choose profile" : item->label;
+                        "Choose port" : view->page == CARD_PROFILE ? "Choose profile" :
+                        view->page == EQUALIZER ? "Equalizer" : item->label;
                     ellipsize(view, "page-title", title, 18, t->text, true);
                 } else {
                     const AudioList *items = audio_list(view->audio, view->tab);
@@ -755,6 +916,7 @@ view_frame(View *view, float width, float height, double elapsed, float dt)
             }
             if (view->page == MIXER) list(view, content_width, content_height);
             else if (view->page == DEVICE) device_details(view, item, content_width, content_height);
+            else if (view->page == EQUALIZER) equalizer_page(view, item, content_width, content_height);
             else choices(view, item, content_width, content_height);
         }
         spacer(view, 0, -1);
@@ -772,6 +934,7 @@ view_frame(View *view, float width, float height, double elapsed, float dt)
         }
         end(view);
     }
+    if (view->eq_due) view->needs_meter_tick = true;
     audio_meters_prune(view->audio);
     return cui_end_frame(view->ui);
 }

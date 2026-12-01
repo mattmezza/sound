@@ -37,7 +37,8 @@ PulseAudio-compatible audio socket. PipeWire provides that socket through
 - **Playback** and **Recording** show a stream’s device, volume, and mute state.
   Use **Move to...** to reroute it.
 - **Output** and **Input** show the default and which devices have active
-  streams. Open **Details...** to set a default, change ports, or adjust balance.
+  streams. Use **Make default** on a device’s row. Open **Details...** to
+  change ports, adjust balance, or open its equalizer.
 - **Input → Details... → Start test** opens a peak meter. Stopping the test or
   leaving the page closes its capture stream. A Bluetooth headset can switch
   profiles while its microphone is in use.
@@ -54,6 +55,39 @@ Amplification above 100% requires an explicit `max_volume` setting.
 | Playback | Input test |
 | --- | --- |
 | ![Playback shows a music stream, its route and its level meter](media/playback.png) | ![The input device details show the microphone test and its peak meter](media/input.png) |
+
+## Equalize a device
+
+Open **Output** or **Input**, then **Details... → Equalizer...**. Choose one
+of five presets or adjust six bands from −12 to +12 dB. **Enable EQ** applies
+the curve. Changes apply live while enabled, and **Bypass** returns to the
+direct route and keeps the curve. Boosts add automatic headroom.
+
+![Sound’s six-band equalizer shows a custom curve for the speakers](media/equalizer.png)
+
+EQ works on local mono and stereo devices with PipeWire and WirePlumber 0.5
+or later. It uses `pipewire`, `pw-cli`, and `pw-metadata`. Monitor sources,
+surround layouts, and devices already built from linked virtual nodes are
+outside the EQ controls. The mixer itself also works on PulseAudio.
+[WirePlumber smart filters](https://pipewire.pages.freedesktop.org/wireplumber/policies/smart_filters.html)
+
+Curves are saved per PipeWire device name in
+`${XDG_STATE_HOME:-$HOME/.local/state}/sound/eq`. Enabled curves stay active
+after Sound closes. On systemd desktops, enable automatic restoration once
+with `systemctl --user enable --now sound-eq.service`. On other setups,
+run `sound eq restore` after PipeWire and WirePlumber start.
+
+~~~sh
+sound eq presets
+sound eq output @default preset Bass
+sound eq input @default set -4 -2 0 2 3 0
+sound eq output @default status
+sound eq output @default off
+sound eq output @default on
+~~~
+
+`status` returns JSON with the saved enable state, whether the filter is
+running, and each band’s frequency and gain.
 
 ## Configure
 
@@ -104,16 +138,18 @@ command=sound launch
 menu=true
 ```
 
-With Launch's in-window workflow support, device selection and quick actions
-stay in the palette. `sound launch` also works as a standalone Launch picker.
+Device selection and quick actions stay in the palette with Launch's
+[in-window workflow support](https://github.com/mattmezza/launch/commit/82846f2).
+`sound launch` also works as a standalone Launch picker.
 
 ## Build and release
 
-`make check` uses Xvfb, xdotool, xwd, Python 3, and a private audio session.
+`make check` uses Xvfb, xdotool, xwd, xprop, Python 3, and a private audio session.
 Install native PulseAudio or the PipeWire and WirePlumber tools, plus
 `pactl`, `paplay`, and `parec`. With both servers installed, set
-`SOUND_TEST_BACKEND=pipewire` to exercise PipeWire. The test uses virtual
-devices and synthetic audio.
+`SOUND_TEST_BACKEND=pipewire` to exercise EQ with virtual devices and
+synthetic audio. Set `SOUND_TEST_LAUNCH` to a Launch executable to test the
+in-window workflow.
 
 `make release name=v0.1.0` pushes a version tag from a commit on `origin/main`.
 GitHub Actions verifies static builds on both architectures and publishes the
