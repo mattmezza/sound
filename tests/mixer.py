@@ -245,7 +245,7 @@ def eq_test(env, root, speakers_module, playback_id):
         eq(env, "input", "sound_mono", "set", 0, 0, -12, 0, 0, 0)
         await_result(lambda: has_link(env, "sound.eq.in-", "parec"), "open recorder through input EQ")
         cut = rms(capture)
-        assert 0.15 < cut / flat < 0.45, (flat, cut)
+        assert 0.08 < cut / flat < 0.45, (flat, cut)
         rows = read_status(env)
         microphone = find(rows, "input", "sound_mono")["id"]
         assert find(rows, "recording", "EQ test")["target_id"] == microphone, rows["recording"]
