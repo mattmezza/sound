@@ -1,0 +1,745 @@
+/* SPDX-License-Identifier: MIT */
+#include "cui/cui_picker.h"
+#include "../base/cui_picker_composition_internal.h"
+#include "../core/cui_prepaint_bounds_internal.h"
+#include "cui/cui_calendar_behavior.h"
+#include "cui/cui_calendar_presentation.h"
+#include "cui/cui_components.h"
+#include "cui/cui_date_picker_calendar.h"
+#include "cui/cui_icon.h"
+#include "cui_picker_paint_internal.h"
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+static cui_id cui_picker_style_id(cui_id id, unsigned index) {
+    return id ^ (UINT64_C(0x713d9902fd4b5a97) + UINT64_C(0x9e3779b97f4a7c15) * index);
+}
+static unsigned cui_picker_style_months(cui_calendar_options o) {
+    return o.months < 1 ? 1 : o.months > 3 ? 3 : o.months;
+}
+static float cui_picker_cell(cui_calendar_options o) {
+    return isfinite(o.cell_size) && o.cell_size >= 20 ? fminf(o.cell_size, 128) : 32;
+}
+static bool cui_picker_style_selected(cui_date d, cui_date_selection s, bool range) {
+    if (!cui_date_valid(s.start))
+        return false;
+    if (!range || !cui_date_valid(s.end))
+        return !cui_date_compare(d, s.start);
+    return cui_date_compare(d, s.start) >= 0 && cui_date_compare(d, s.end) <= 0;
+}
+static void cui_picker_paint_cell(cui_context *ui, cui_id id, const cui_theme *t, cui_str label,
+                                  float size, bool disabled, bool selected, bool today,
+                                  bool neighboring) {
+    cui_begin_box(ui, id,
+                  (cui_box){.width = size,
+                            .height = size,
+                            .align_x = CUI_ALIGN_CENTER,
+                            .align_y = CUI_ALIGN_CENTER,
+                            .radius = t->radius,
+                            .background = selected ? t->primary
+                                          : today  ? t->accent
+                                                   : t->surface,
+                            .border = cui_focused(ui) == id ? t->focus : t->border,
+                            .border_width = cui_focused(ui) == id ? 2 : 0});
+    cui_text(ui, label, fminf(t->font_size, size * .625f),
+             disabled      ? t->muted
+             : selected    ? t->on_primary
+             : today       ? t->accent_foreground
+             : neighboring ? t->muted
+                           : t->text);
+    cui_end_box(ui);
+}
+static void cui_picker_paint_navigation(cui_context *ui, cui_id id, const cui_theme *t, float size,
+                                        bool disabled, bool previous, bool year) {
+    cui_begin_box(ui, id,
+                  (cui_box){.width = size,
+                            .height = size,
+                            .row = true,
+                            .align_x = CUI_ALIGN_CENTER,
+                            .align_y = CUI_ALIGN_CENTER,
+                            .radius = t->radius,
+                            .background = t->surface,
+                            .border = cui_focused(ui) == id ? t->focus : t->border,
+                            .border_width = cui_focused(ui) == id ? 2 : 0});
+    for (unsigned i = 0; i < (year ? 2u : 1u); i++)
+        cui_icon_named(ui, cui_picker_style_id(id, i), t,
+                       cui_string(previous ? "chevron-left" : "chevron-right"),
+                       (cui_icon_options){.size = CUI_ICON_CUSTOM,
+                                          .custom_size = size * (year ? .3f : .5f),
+                                          .custom_color = true,
+                                          .color = disabled ? t->muted : t->text});
+    cui_end_box(ui);
+}
+static bool cui_picker_style_year_page(int page, cui_calendar_options o) {
+    if (page < 1 || page > 9999)
+        return false;
+    for (unsigned year = (unsigned)page; year < (unsigned)page + 20 && year <= 9999; year++)
+        if (cui_calendar_year_enabled(year, o))
+            return true;
+    return false;
+}
+static void cui_picker_paint_calendar_headers(cui_context *ui, cui_id id, const cui_theme *t,
+                                              const cui_calendar_state *s, cui_calendar_options o,
+                                              float cell) {
+    const cui_date_locale *locale = o.locale;
+    const char *month = locale ? locale->months[s->month.month - 1] : NULL;
+    if (!month)
+        month = cui_date_locale_builtin(CUI_DATE_LOCALE_EN_US)->months[s->month.month - 1];
+    char year[16];
+    snprintf(year, sizeof year, "%04d", s->month.year);
+    for (unsigned part = 0; part < 2; part++) {
+        cui_id header = part ? cui_calendar_navigation_id(id, 5) : cui_calendar_month_toggle_id(id);
+        bool active = s->view == (part ? CUI_CALENDAR_YEARS : CUI_CALENDAR_MONTHS);
+        cui_begin_box(ui, header,
+                      (cui_box){.width = -1,
+                                .height = cell,
+                                .align_x = CUI_ALIGN_CENTER,
+                                .align_y = CUI_ALIGN_CENTER,
+                                .radius = t->radius,
+                                .background = active ? t->accent : t->surface,
+                                .border = t->focus,
+                                .border_width = cui_focused(ui) == header ? 2 : 0});
+        cui_text(ui, cui_string(part ? year : month), fminf(t->font_size, cell * .4f),
+                 o.disabled ? t->muted
+                 : active   ? t->accent_foreground
+                            : t->text);
+        cui_end_box(ui);
+    }
+}
+static void cui_picker_paint_calendar(cui_context *ui, cui_id id, const cui_theme *t,
+                                      cui_calendar_state *s, cui_date_selection *selection,
+                                      cui_calendar_options o,
+                                      cui_calendar_presentation_options presentation) {
+    if (!t || !s || !selection)
+        return;
+    float cell = cui_picker_cell(o), gap = 2, width = cell * 7 + gap * 6;
+    unsigned months = cui_picker_style_months(o);
+    bool month_toggle = presentation.month_toggle && months == 1;
+    const char *weekday[] = {"Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"};
+    cui_begin_box(ui, id,
+                  (cui_box){.row = true,
+                            .gap = t->gap,
+                            .padding = t->padding,
+                            .radius = t->radius,
+                            .background = t->surface});
+    if (s->view != CUI_CALENDAR_DAYS) {
+        bool years = s->view == CUI_CALENDAR_YEARS;
+        cui_begin_box(ui, cui_picker_style_id(id, 800), (cui_box){.width = width, .gap = gap});
+        cui_begin_box(
+            ui, 0,
+            (cui_box){.row = true, .width = -1, .height = cell, .align_y = CUI_ALIGN_CENTER});
+        if (years)
+            cui_picker_paint_navigation(
+                ui, cui_calendar_navigation_id(id, 1), t, cell,
+                o.disabled || !cui_picker_style_year_page((int)s->year_page - 20, o), true, true);
+        if (month_toggle)
+            cui_picker_paint_calendar_headers(ui, id, t, s, o, cell);
+        else {
+            char heading[40];
+            unsigned last = s->year_page + 19;
+            if (last > 9999)
+                last = 9999;
+            if (years)
+                snprintf(heading, sizeof heading, "%u–%u", s->year_page, last);
+            else
+                snprintf(heading, sizeof heading, "%04d", s->month.year);
+            cui_begin_box(ui, cui_calendar_navigation_id(id, 5),
+                          (cui_box){.width = -1,
+                                    .height = cell,
+                                    .align_x = CUI_ALIGN_CENTER,
+                                    .align_y = CUI_ALIGN_CENTER});
+            cui_text(ui, cui_string(heading), t->font_size, t->text);
+            cui_end_box(ui);
+        }
+        if (years)
+            cui_picker_paint_navigation(
+                ui, cui_calendar_navigation_id(id, 4), t, cell,
+                o.disabled || !cui_picker_style_year_page((int)s->year_page + 20, o), false, true);
+        cui_end_box(ui);
+        unsigned first = years ? s->year_page : 1, total = years ? 20 : 12;
+        for (unsigned row = 0; row < total / 4; row++) {
+            cui_begin_box(ui, 0, (cui_box){.row = true, .gap = gap});
+            for (unsigned col = 0; col < 4; col++) {
+                unsigned item = first + row * 4 + col;
+                cui_id child =
+                    years ? cui_calendar_year_id(id, item) : cui_calendar_month_id(id, item);
+                char number[16];
+                snprintf(number, sizeof number, "%u", item);
+                const cui_date_locale *locale =
+                    o.locale ? o.locale : cui_date_locale_builtin(CUI_DATE_LOCALE_EN_US);
+                const char *label = years ? number : locale->months[item - 1];
+                if (!label)
+                    label = cui_date_locale_builtin(CUI_DATE_LOCALE_EN_US)->months[item - 1];
+                bool enabled = years ? cui_calendar_year_enabled(item, o)
+                                     : cui_calendar_month_enabled((unsigned)s->month.year, item, o);
+                cui_begin_box(ui, child,
+                              (cui_box){.width = (width - gap * 3) / 4,
+                                        .height = cell * 1.2f,
+                                        .align_x = CUI_ALIGN_CENTER,
+                                        .align_y = CUI_ALIGN_CENTER,
+                                        .radius = t->radius,
+                                        .background = t->surface,
+                                        .border = cui_focused(ui) == child ? t->focus : t->border,
+                                        .border_width = cui_focused(ui) == child ? 2 : 0});
+                if (!years || item <= 9999)
+                    cui_text(ui, cui_string(label), fminf(t->font_size, cell * .4f),
+                             enabled ? t->text : t->muted);
+                cui_end_box(ui);
+            }
+            cui_end_box(ui);
+        }
+        cui_end_box(ui);
+        cui_end_box(ui);
+        return;
+    }
+    for (unsigned m = 0; m < months; ++m) {
+        cui_date month = cui_date_add_months(s->month, (int)m), grid[42];
+        if (!cui_date_valid(month))
+            continue;
+        cui_calendar_grid(month, cui_calendar_first_weekday(o), grid);
+        cui_begin_box(ui, cui_picker_style_id(id, 10 + m), (cui_box){.width = width, .gap = gap});
+        cui_begin_box(
+            ui, cui_picker_style_id(id, 20 + m),
+            (cui_box){
+                .row = true, .gap = gap, .width = -1, .height = cell, .align_y = CUI_ALIGN_CENTER});
+        if (m == 0) {
+            cui_picker_paint_navigation(ui, cui_calendar_navigation_id(id, 1), t, cell, o.disabled,
+                                        true, true);
+            cui_picker_paint_navigation(ui, cui_calendar_navigation_id(id, 2), t, cell, o.disabled,
+                                        true, false);
+        }
+        if (month_toggle)
+            cui_picker_paint_calendar_headers(ui, id, t, s, o, cell);
+        else {
+            char title[24];
+            snprintf(title, sizeof(title), "%04d-%02d", month.year, month.month);
+            cui_begin_box(
+                ui, m == 0 ? cui_calendar_navigation_id(id, 5) : cui_picker_style_id(id, 40 + m),
+                (cui_box){.width = -1,
+                          .height = cell,
+                          .align_x = CUI_ALIGN_CENTER,
+                          .align_y = CUI_ALIGN_CENTER});
+            if (o.locale) {
+                const char *month_label = o.locale->months[month.month - 1];
+                if (!month_label)
+                    month_label =
+                        cui_date_locale_builtin(CUI_DATE_LOCALE_EN_US)->months[month.month - 1];
+                cui_text(ui, cui_string(month_label), fminf(t->font_size, cell * .4f), t->text);
+                snprintf(title, sizeof title, "%04d", month.year);
+                cui_text(ui, cui_string(title), fminf(t->font_size, cell * .4f), t->text);
+            } else
+                cui_text(ui, cui_string(title), fminf(t->font_size, cell * .625f), t->text);
+            cui_end_box(ui);
+        }
+        if (m == 0) {
+            cui_picker_paint_navigation(ui, cui_calendar_navigation_id(id, 3), t, cell, o.disabled,
+                                        false, false);
+            cui_picker_paint_navigation(ui, cui_calendar_navigation_id(id, 4), t, cell, o.disabled,
+                                        false, true);
+        }
+        cui_end_box(ui);
+        cui_begin_box(ui, cui_picker_style_id(id, 30 + m), (cui_box){.row = true, .gap = gap});
+        for (unsigned w = 0; w < 7; ++w) {
+            cui_begin_box(ui, cui_picker_style_id(id, 100 + m * 7 + w),
+                          (cui_box){.width = cell,
+                                    .height = cell * .7f,
+                                    .align_x = CUI_ALIGN_CENTER,
+                                    .align_y = CUI_ALIGN_CENTER});
+            cui_text(
+                ui,
+                cui_string(o.locale && o.locale->weekdays[(cui_calendar_first_weekday(o) + w) % 7]
+                               ? o.locale->weekdays[(cui_calendar_first_weekday(o) + w) % 7]
+                               : weekday[(cui_calendar_first_weekday(o) + w) % 7]),
+                t->font_size * .8f, t->muted);
+            cui_end_box(ui);
+        }
+        cui_end_box(ui);
+        for (unsigned row = 0; row < 6; ++row) {
+            cui_begin_box(ui, cui_picker_style_id(id, 200 + m * 6 + row),
+                          (cui_box){.row = true, .gap = gap});
+            for (unsigned col = 0; col < 7; ++col) {
+                unsigned index = row * 7 + col;
+                cui_calendar_cell_info info = {0};
+                bool visible =
+                    presentation.neighboring_days
+                        ? cui_calendar_cell_resolve(id, s->month, cui_calendar_first_weekday(o), m,
+                                                    index, &info)
+                        : cui_date_valid(grid[index]) && grid[index].month == month.month &&
+                              grid[index].year == month.year;
+                if (visible) {
+                    char label[16];
+                    snprintf(label, sizeof(label), "%d", grid[index].day);
+                    cui_picker_paint_cell(
+                        ui,
+                        presentation.neighboring_days ? info.id
+                                                      : cui_calendar_day_id(id, grid[index]),
+                        t, cui_string(label), cell, !cui_calendar_date_enabled(grid[index], o),
+                        cui_picker_style_selected(grid[index], *selection, o.range),
+                        cui_date_valid(presentation.today) &&
+                            !cui_date_compare(grid[index], presentation.today),
+                        presentation.neighboring_days && info.neighboring);
+                } else {
+                    cui_begin_box(ui, cui_picker_style_id(id, 400 + m * 42 + index),
+                                  (cui_box){.width = cell, .height = cell});
+                    cui_end_box(ui);
+                }
+            }
+            cui_end_box(ui);
+        }
+        cui_end_box(ui);
+    }
+    cui_end_box(ui);
+}
+cui_calendar_result cui_calendar(cui_context *ui, cui_id id, const cui_theme *t,
+                                 cui_calendar_state *s, cui_date_selection *selection,
+                                 cui_calendar_options o) {
+    if (!t)
+        return (cui_calendar_result){0};
+    cui_calendar_result result = cui_base_calendar(ui, id, s, selection, o);
+    cui_picker_paint_calendar(ui, id, t, s, selection, o, (cui_calendar_presentation_options){0});
+    return result;
+}
+cui_calendar_result cui_calendar_ex(cui_context *ui, cui_id id, const cui_theme *t,
+                                    cui_calendar_state *s, cui_date_selection *selection,
+                                    cui_calendar_options o,
+                                    cui_calendar_presentation_options presentation) {
+    if (!t)
+        return (cui_calendar_result){0};
+    cui_calendar_result result = cui_base_calendar_ex(ui, id, s, selection, o, presentation);
+    cui_picker_paint_calendar(ui, id, t, s, selection, o, presentation);
+    return result;
+}
+cui_calendar_result cui_calendar_with_behavior(cui_context *ui, cui_id id, const cui_theme *t,
+                                               cui_calendar_state *s, cui_date_selection *selection,
+                                               cui_calendar_options o,
+                                               cui_calendar_presentation_options presentation,
+                                               cui_calendar_behavior_options behavior) {
+    if (!t)
+        return (cui_calendar_result){0};
+    cui_calendar_result result =
+        cui_base_calendar_with_behavior(ui, id, s, selection, o, presentation, behavior);
+    cui_picker_paint_calendar(ui, id, t, s, selection, o, presentation);
+    return result;
+}
+/* Private action facade paint seam; never reduces or submits semantics. */
+void cui_picker_actions_paint(cui_context *ui, cui_id id, const cui_theme *t, cui_calendar_state *s,
+                              cui_date_selection *value, cui_calendar_options o,
+                              cui_calendar_presentation_options presentation) {
+    cui_picker_paint_calendar(ui, id, t, s, value, o, presentation);
+}
+void cui_picker_paint_date_button(cui_context *ui, cui_id id, const cui_theme *t, cui_str label,
+                                  float width, bool disabled, bool clear,
+                                  cui_date_picker_presentation_v1 presentation) {
+    cui_button_paint(ui, id, t, label,
+                     (cui_button_options){.variant = presentation.minimal ? CUI_BUTTON_GHOST
+                                                                          : CUI_BUTTON_OUTLINE,
+                                          .design_size = presentation.design_size,
+                                          .hide_focus_ring = presentation.hide_focus_ring,
+                                          .width = width,
+                                          .disabled = disabled,
+                                          .icon = clear ? (cui_str){0} : cui_string("calendar")});
+}
+typedef struct {
+    cui_id trigger;
+    cui_rect previous;
+} cui_picker_anchor_watch;
+
+static bool cui_picker_date_anchor_changed(const cui_prepaint_info *info, const void *data,
+                                           cui_prepaint_writer *writer) {
+    (void)info;
+    const cui_picker_anchor_watch *watch = data;
+    cui_rect current;
+    if (cui_core_prepaint_layout_bounds(writer, watch->trigger, &current) &&
+        (current.x != watch->previous.x || current.y != watch->previous.y ||
+         current.w != watch->previous.w || current.h != watch->previous.h))
+        cui_prepaint_request_frame(writer);
+    return true;
+}
+void cui_picker_watch_date_anchor(cui_context *ui, cui_id trigger, cui_rect previous) {
+    const cui_picker_anchor_watch watch = {trigger, previous};
+    (void)cui_set_prepaint(ui, (cui_prepaint_options){.callback = cui_picker_date_anchor_changed,
+                                                      .payload = &watch,
+                                                      .payload_bytes = sizeof watch,
+                                                      .command_budget = 1});
+}
+
+typedef struct {
+    cui_scroll_state scroll;
+    cui_rect content;
+    uint64_t frame;
+    cui_id focus;
+    float height;
+} cui_picker_popup_scroll_state;
+
+static cui_size cui_picker_popup_content(const cui_theme *t, cui_calendar_options calendar,
+                                         float minimum_width, float extra_height) {
+    float cell = cui_picker_cell(calendar);
+    unsigned months = cui_picker_style_months(calendar);
+    float width = (cell * 7 + 12) * months + t->padding * 2 + t->gap * (months - 1);
+    return (cui_size){fmaxf(width, minimum_width),
+                      cell * 7.7f + 14 + t->padding * 2 + extra_height};
+}
+
+static void cui_picker_popup_fit_width(const cui_theme *t, cui_calendar_options *calendar,
+                                       float width) {
+    unsigned months = cui_picker_style_months(*calendar);
+    float available = (width - 2 * t->padding - (months - 1) * t->gap) / months;
+    calendar->cell_size =
+        fmaxf(20, fminf(cui_picker_cell(*calendar), floorf((available - 12) / 7)));
+}
+
+cui_picker_popup_layout cui_picker_popup_resolve(const cui_theme *t, cui_date_picker_options *o,
+                                                 cui_picker_popup_view view, float minimum_width,
+                                                 float extra_height) {
+    cui_picker_popup_layout layout = {0};
+    cui_rect viewport = o->viewport;
+    bool valid_viewport = isfinite(viewport.x) && isfinite(viewport.y) && isfinite(viewport.w) &&
+                          isfinite(viewport.h) && viewport.w > 0 && viewport.h > 0;
+    bool fit_calendar = view.responsive && valid_viewport && isfinite(o->calendar.cell_size) &&
+                        o->calendar.cell_size >= 0;
+    if (fit_calendar)
+        cui_picker_popup_fit_width(t, &o->calendar, viewport.w);
+    layout.content = cui_picker_popup_content(t, o->calendar, minimum_width, extra_height);
+    layout.minimum_height = fmaxf(48, 2 * t->font_size);
+    if (view.responsive && valid_viewport && layout.content.height > viewport.h &&
+        viewport.h >= layout.minimum_height) {
+        layout.overflow = true;
+        layout.scroll = cui_scroll_resolve(t, (cui_scroll_options){.width = viewport.w,
+                                                                   .height = viewport.h,
+                                                                   .vertical = true,
+                                                                   .axis_lock = true,
+                                                                   .scrollbar_style = view.style});
+        layout.gutter = viewport.w - cui_scroll_layout(layout.scroll).viewport.width;
+        if (fit_calendar)
+            cui_picker_popup_fit_width(t, &o->calendar, viewport.w - layout.gutter);
+        layout.content = cui_picker_popup_content(t, o->calendar, minimum_width, extra_height);
+    }
+    layout.usable = valid_viewport && isfinite(layout.content.width) &&
+                    isfinite(layout.content.height) &&
+                    layout.content.width + layout.gutter <= viewport.w &&
+                    (layout.overflow || layout.content.height <= viewport.h);
+    return layout;
+}
+
+static void cui_picker_popup_reveal_focus(cui_context *ui, cui_id popup, cui_id body,
+                                          cui_picker_popup_scroll_state *s, float height) {
+    cui_id focus = cui_focused(ui);
+    if (!focus || focus == cui_scrollbar_id(body, true) || !cui_focus_within(ui, popup)) {
+        s->focus = 0;
+        return;
+    }
+    if (focus == s->focus && height == s->height)
+        return;
+    cui_rect target = cui_bounds(ui, focus);
+    if (target.h <= 0 || s->content.h <= 0)
+        return;
+    float top = target.y - s->content.y;
+    s->scroll.y = fminf(top, fmaxf(s->scroll.y, top + target.h - height));
+    s->focus = focus;
+}
+
+bool cui_picker_popup_begin(cui_context *ui, cui_id trigger, const cui_theme *t,
+                            cui_overlay *overlay, cui_rect viewport, cui_picker_popup_layout layout,
+                            bool track_anchor, bool was_open, cui_picker_popup_scope *scope) {
+    *scope = (cui_picker_popup_scope){0};
+    cui_rect anchor = cui_bounds(ui, trigger);
+    cui_size panel = layout.content;
+    if (layout.overflow) {
+        float above = anchor.y - viewport.y - 4;
+        float below = viewport.y + viewport.h - anchor.y - anchor.h - 4;
+        float side = fminf(viewport.h, fmaxf(above, below));
+        panel.height = side >= layout.minimum_height ? side : viewport.h;
+        panel.width += layout.gutter;
+    }
+    cui_popup_result placement = cui_popup_place(anchor, panel, viewport, CUI_POPUP_BELOW, 4);
+    cui_overlay_set_bounds(overlay, placement.bounds);
+    if (!cui_overlay_begin(ui, overlay))
+        return false;
+    cui_begin_portal(ui, overlay->id,
+                     (cui_box){.background = t->surface,
+                               .border = t->border,
+                               .border_width = 1,
+                               .radius = t->radius,
+                               .align_x = CUI_ALIGN_CENTER,
+                               .align_y = CUI_ALIGN_CENTER,
+                               .clip = true},
+                     placement.bounds, 100);
+    if (track_anchor)
+        cui_picker_watch_date_anchor(ui, trigger, anchor);
+    if (!layout.overflow)
+        return true;
+
+    cui_picker_popup_scroll_state *s =
+        cui_resource_get(ui, overlay->id, UINT64_C(0x25a6323d8f5c14be), sizeof *s, NULL, NULL);
+    if (!s)
+        return true;
+    uint64_t frame = cui_frame_sequence(ui);
+    if (!was_open || s->frame + 1 != frame)
+        *s = (cui_picker_popup_scroll_state){0};
+    s->frame = frame;
+    cui_id body = overlay->id ^ UINT64_C(0x19401103ef2cd125);
+    cui_id content = overlay->id ^ UINT64_C(0xb4871edd8583f6a9);
+    cui_scroll_options scroll = layout.scroll;
+    scroll.width = panel.width;
+    scroll.height = panel.height;
+    scroll.content_height = s->content.h > 0 ? s->content.h : layout.content.height;
+    cui_picker_popup_reveal_focus(ui, overlay->id, body, s, scroll.height);
+    s->height = scroll.height;
+    if (cui_scrollable_begin(ui, body, t, &s->scroll, scroll)) {
+        cui_begin_box(ui, content, (cui_box){.width = -1, .align_x = CUI_ALIGN_CENTER});
+        cui_track_bounds(ui, content, &s->content);
+        *scope = (cui_picker_popup_scope){.state = &s->scroll, .options = scroll, .body = body};
+    }
+    return true;
+}
+
+void cui_picker_popup_end(cui_context *ui, const cui_theme *t, cui_picker_popup_scope *scope) {
+    if (scope->state) {
+        cui_end_box(ui);
+        cui_scrollable_end_ex(ui, scope->body, t, scope->state, scope->options);
+    }
+    cui_end_box(ui);
+    cui_overlay_end(ui);
+}
+
+void cui_picker_popup_viewport_reason(cui_picker_popup_trace *trace, bool disabled_by_viewport) {
+    if (disabled_by_viewport && trace && trace->reason == CUI_DATE_PICKER_POPUP_DISABLED)
+        trace->reason = CUI_DATE_PICKER_POPUP_INVALID_VIEWPORT;
+}
+
+bool cui_picker_date_picker_styled(cui_context *ui, cui_id id, const cui_theme *t, cui_str name,
+                                   cui_date_picker_state *s, cui_date_selection *selection,
+                                   cui_date_picker_options o,
+                                   cui_date_picker_calendar_options extension,
+                                   cui_picker_trigger_format *format,
+                                   cui_date_picker_presentation_v1 presentation, bool track_anchor,
+                                   cui_picker_popup_view view, cui_picker_popup_trace *popup) {
+    if (!ui || !t || !s || !selection)
+        return false;
+    cui_picker_popup_layout layout = cui_picker_popup_resolve(t, &o, view, 0, 0);
+    bool viewport_disabled =
+        view.responsive && !layout.usable && !o.disabled && !o.calendar.disabled;
+    o.disabled |= view.responsive && !layout.usable;
+    bool was_open = s->overlay.open;
+    cui_calendar_result result = cui_picker_date_reduce_present(
+        ui, id, cui_picker_style_id(id, 900), name, s, selection, o, extension, format, popup);
+    cui_picker_popup_viewport_reason(popup, viewport_disabled);
+    char value[200], end_value[96];
+    cui_str description = cui_picker_trigger_text(format);
+    cui_str label = description;
+    if (!label.length && cui_date_valid(selection->start)) {
+        cui_date_format_locale(selection->start, o.calendar.locale, value, sizeof value);
+        if (o.calendar.range && cui_date_valid(selection->end)) {
+            cui_date_format_locale(selection->end, o.calendar.locale, end_value, sizeof end_value);
+            size_t used = strlen(value);
+            snprintf(value + used, sizeof value - used, " / %s", end_value);
+        }
+        label = cui_string(value);
+    } else if (!label.length)
+        label = o.placeholder.length ? o.placeholder : cui_string("Select date");
+    cui_picker_paint_date_button(ui, id, t, label, isfinite(o.width) && o.width > 0 ? o.width : 240,
+                                 o.disabled, false, presentation);
+    if (!s->overlay.open)
+        return result.changed;
+    if (!isfinite(o.viewport.x) || !isfinite(o.viewport.y) || !isfinite(o.viewport.w) ||
+        !isfinite(o.viewport.h) || o.viewport.w <= 0 || o.viewport.h <= 0) {
+        cui_overlay_close(ui, &s->overlay);
+        cui_picker_trace_popup(popup, CUI_DATE_PICKER_POPUP_INVALID_VIEWPORT, SIZE_MAX);
+        return false;
+    }
+    cui_picker_popup_scope scope;
+    if (!cui_picker_popup_begin(ui, id, t, &s->overlay, o.viewport, layout, track_anchor, was_open,
+                                &scope))
+        return false;
+    cui_calendar_options calendar = o.calendar;
+    calendar.disabled = calendar.disabled || o.disabled;
+    cui_calendar_submit_ex(ui, cui_picker_style_id(id, 900), &s->calendar, *selection, calendar,
+                           extension.presentation);
+    cui_picker_paint_calendar(ui, cui_picker_style_id(id, 900), t, &s->calendar, selection,
+                              calendar, extension.presentation);
+    if (!was_open) {
+        cui_id calendar_id = cui_picker_style_id(id, 900);
+        cui_id focus = s->calendar.view == CUI_CALENDAR_YEARS
+                           ? (cui_calendar_year_enabled(s->calendar.year_cursor, calendar)
+                                  ? cui_calendar_year_id(calendar_id, s->calendar.year_cursor)
+                                  : cui_calendar_navigation_id(calendar_id, 5))
+                       : s->calendar.view == CUI_CALENDAR_MONTHS
+                           ? cui_calendar_month_id(calendar_id, s->calendar.month_cursor)
+                           : cui_calendar_day_id(calendar_id, s->calendar.cursor);
+        cui_focus(ui, focus);
+    }
+    cui_picker_popup_end(ui, t, &scope);
+    cui_set_semantic_details(ui, id,
+                             (cui_semantic_details){.description = description,
+                                                    .expanded = s->overlay.open,
+                                                    .controls = s->overlay.id});
+    return result.changed;
+}
+bool cui_date_picker_ex(cui_context *ui, cui_id id, const cui_theme *t, cui_str name,
+                        cui_date_picker_state *s, cui_date_selection *selection,
+                        cui_date_picker_options o, cui_date_picker_calendar_options extension) {
+    return cui_picker_date_picker_styled(ui, id, t, name, s, selection, o, extension, NULL,
+                                         (cui_date_picker_presentation_v1){0}, false,
+                                         (cui_picker_popup_view){0}, NULL);
+}
+bool cui_date_picker(cui_context *ui, cui_id id, const cui_theme *t, cui_str name,
+                     cui_date_picker_state *s, cui_date_selection *selection,
+                     cui_date_picker_options o) {
+    return cui_date_picker_ex(ui, id, t, name, s, selection, o,
+                              (cui_date_picker_calendar_options){0});
+}
+void cui_picker_time_paint(cui_context *ui, cui_id id, const cui_theme *t, const cui_time *time,
+                           cui_time_options options) {
+    if (!ui || !t || !time || !cui_time_valid(*time))
+        return;
+    cui_begin_box(ui, id,
+                  (cui_box){.row = true,
+                            .gap = 4,
+                            .padding = t->padding,
+                            .radius = t->radius,
+                            .background = t->surface,
+                            .border = t->border,
+                            .border_width = 1});
+    for (unsigned i = 0; i < 4; ++i) {
+        if ((i == 2 && !options.seconds) || (i == 3 && !options.twelve_hour))
+            continue;
+        char text[4];
+        unsigned value =
+            i == 0   ? (options.twelve_hour ? (time->hour % 12 ? time->hour % 12 : 12) : time->hour)
+            : i == 1 ? time->minute
+                     : time->second;
+        if (i == 3)
+            snprintf(text, sizeof(text), "%s", time->hour >= 12 ? "PM" : "AM");
+        else
+            snprintf(text, sizeof(text), "%02u", value);
+        cui_id segment = cui_time_segment_id(id, i);
+        cui_begin_box(
+            ui, segment,
+            (cui_box){.width = t->font_size * 2,
+                      .padding = 2,
+                      .radius = t->radius,
+                      .background = cui_focused(ui) == segment ? t->primary : t->surface});
+        cui_text(ui, cui_string(text), t->font_size,
+                 options.disabled             ? t->muted
+                 : cui_focused(ui) == segment ? t->on_primary
+                                              : t->text);
+        cui_end_box(ui);
+        if (i == 0 || (i == 1 && options.seconds))
+            cui_text(ui, cui_string(":"), t->font_size, t->muted);
+    }
+    cui_end_box(ui);
+}
+bool cui_time_field(cui_context *ui, cui_id id, const cui_theme *t, cui_str name,
+                    cui_time_state *state, cui_time *time, cui_time_options options) {
+    if (!t || !state || !time || !cui_time_valid(*time))
+        return false;
+    bool changed = cui_base_time_field(ui, id, name, state, time, options);
+    cui_picker_time_paint(ui, id, t, time, options);
+    return changed;
+}
+bool cui_color_picker(cui_context *ui, cui_id id, const cui_theme *t, cui_color_state *state,
+                      cui_color *color, cui_color_picker_options options) {
+    if (!t || !state || !color || (!options.palette && options.palette_count) ||
+        options.palette_count > 64)
+        return false;
+    bool changed = cui_base_color_picker(ui, id, state, color, options);
+    float width =
+        isfinite(options.width) && options.width >= 120 ? fminf(options.width, 1000) : 240;
+    cui_begin_box(
+        ui, id,
+        (cui_box){
+            .gap = t->gap, .padding = t->padding, .radius = t->radius, .background = t->surface});
+    cui_begin_box(ui, cui_color_part_id(id, 2), (cui_box){.width = width, .height = width * .6f});
+    for (unsigned y = 0; y < 8; ++y) {
+        cui_begin_box(ui, cui_picker_style_id(id, 1000 + y),
+                      (cui_box){.row = true, .height = width * .6f / 8});
+        for (unsigned x = 0; x < 12; ++x) {
+            cui_hsv hsv = {state->hsv.hue, x / 11.f, 1 - y / 7.f, 1};
+            bool marker = (unsigned)lroundf(state->hsv.saturation * 11) == x &&
+                          (unsigned)lroundf((1 - state->hsv.value) * 7) == y;
+            cui_begin_box(ui, cui_picker_style_id(id, 1100 + y * 12 + x),
+                          (cui_box){.width = width / 12,
+                                    .height = width * .6f / 8,
+                                    .background = cui_color_from_hsv(hsv),
+                                    .border = marker ? t->focus : (cui_color){0},
+                                    .border_width = marker ? 2 : 0});
+            cui_end_box(ui);
+        }
+        cui_end_box(ui);
+    }
+    cui_end_box(ui);
+    cui_begin_box(ui, cui_color_part_id(id, 1),
+                  (cui_box){.row = true, .width = width, .height = 20});
+    for (unsigned x = 0; x < 24; ++x) {
+        cui_begin_box(ui, cui_picker_style_id(id, 1300 + x),
+                      (cui_box){.width = width / 24,
+                                .height = 20,
+                                .background = cui_color_from_hsv((cui_hsv){x * 15.f, 1, 1, 1})});
+        cui_end_box(ui);
+    }
+    cui_end_box(ui);
+    if (options.alpha) {
+        cui_begin_box(
+            ui, cui_color_part_id(id, 3),
+            (cui_box){.row = true, .width = width, .height = 20, .background = t->border});
+        for (unsigned x = 0; x < 16; ++x) {
+            cui_color c = *color;
+            c.a = (uint8_t)(x * 17);
+            cui_begin_box(ui, cui_picker_style_id(id, 1400 + x),
+                          (cui_box){.width = width / 16, .height = 20, .background = c});
+            cui_end_box(ui);
+        }
+        cui_end_box(ui);
+    }
+    const char *names[] = {"R", "G", "B", "A"};
+    unsigned channels[] = {color->r, color->g, color->b, color->a};
+    for (unsigned i = 0; i < (options.alpha ? 4u : 3u); ++i) {
+        char label[24];
+        snprintf(label, sizeof(label), "%s %u", names[i], channels[i]);
+        cui_id part = cui_color_part_id(id, 20 + i);
+        cui_begin_box(ui, part,
+                      (cui_box){.width = width,
+                                .height = 40,
+                                .gap = 4,
+                                .radius = t->radius,
+                                .border = cui_focused(ui) == part ? t->focus : t->border,
+                                .border_width = 1});
+        cui_text(ui, cui_string(label), t->font_size, options.disabled ? t->muted : t->text);
+        if (channels[i]) {
+            cui_begin_box(ui, cui_picker_style_id(id, 1500 + i),
+                          (cui_box){.width = width * channels[i] / 255.f,
+                                    .height = 4,
+                                    .background = t->primary});
+            cui_end_box(ui);
+        }
+        cui_end_box(ui);
+    }
+    char hex[10];
+    cui_color_format_hex(*color, options.alpha, hex, sizeof(hex));
+    cui_begin_box(ui, cui_picker_style_id(id, 1600), (cui_box){.row = true, .gap = t->gap});
+    cui_begin_box(ui, cui_picker_style_id(id, 1601),
+                  (cui_box){.width = 24,
+                            .height = 24,
+                            .background = *color,
+                            .border = t->border,
+                            .border_width = 1});
+    cui_end_box(ui);
+    cui_text(ui, cui_string(hex), t->font_size, t->text);
+    cui_end_box(ui);
+    if (options.palette_count) {
+        cui_begin_box(ui, cui_picker_style_id(id, 1700), (cui_box){.row = true, .gap = 4});
+        for (size_t i = 0; i < options.palette_count; ++i) {
+            cui_begin_box(ui, cui_color_part_id(id, 100 + (unsigned)i),
+                          (cui_box){.width = 24,
+                                    .height = 24,
+                                    .background = options.palette[i],
+                                    .border = t->border,
+                                    .border_width = 1,
+                                    .radius = t->radius});
+            cui_end_box(ui);
+        }
+        cui_end_box(ui);
+    }
+    cui_end_box(ui);
+    return changed;
+}

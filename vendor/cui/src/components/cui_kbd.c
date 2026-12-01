@@ -1,0 +1,102 @@
+/* SPDX-License-Identifier: MIT */
+#include "cui/cui_kbd.h"
+#include "../base/cui_kbd_internal.h"
+#include "../core/cui_text_paint_internal.h"
+#include <math.h>
+
+static bool kbd_ready(cui_context *ui, cui_id id, const cui_theme *theme) {
+    return ui && id && theme && cui_frame_is_submitting(ui) && isfinite(theme->font_size) &&
+           theme->font_size > 0 && theme->font_size <= 512 && isfinite(theme->radius) &&
+           theme->radius >= 0;
+}
+
+static bool kbd_draw_label(cui_context *ui, cui_id id, const cui_theme *theme, cui_str label,
+                           cui_kbd_options options, const cui_kbd_style *style, bool literal) {
+    float scale = theme->font_size / 16;
+    cui_text_defaults defaults = {0};
+    if (options.plain) {
+        style = NULL;
+        defaults = cui_get_text_defaults(ui);
+    }
+    const cui_typography_token *custom_type = style ? style->typography : NULL;
+    const cui_text_paint *custom_paint = style ? style->text_paint : NULL;
+    cui_typography_token type = {.size = literal         ? theme->font_size * .8f
+                                         : options.plain ? theme->font_size
+                                                         : 12 * scale,
+                                 .line_height = literal || options.plain ? 0 : 12 * scale,
+                                 .align = CUI_TEXT_ALIGN_CENTER,
+                                 .wrap = true};
+    if (custom_type)
+        type = *custom_type;
+    if (defaults.font_size > 0)
+        type.size = defaults.font_size;
+    if (!cui_typography_token_valid(type) || !isfinite(type.style.letter_spacing) ||
+        (type.style.letter_spacing && !(cui_text_capabilities(ui) & CUI_TEXT_CAP_LETTER_SPACING)) ||
+        (custom_paint && !cui_text_paint_valid(*custom_paint, false)))
+        return false;
+    float border = !options.plain && options.outline ? 1 : 0;
+    cui_box box = {0};
+    if (style && style->box)
+        box = *style->box;
+    else if (literal) {
+        box = (cui_box){.padding = 4,
+                        .radius = theme->radius * .5f,
+                        .background = theme->background,
+                        .border = theme->border,
+                        .border_width = 1};
+    } else if (!options.plain) {
+        cui_size measured = cui_measure_text_ex(ui, label, type.size, type.style);
+        float line = type.line_height > 0 ? type.line_height : measured.height;
+        box = (cui_box){.width = fmaxf(20 * scale, measured.width + 8 * scale + 2 * border),
+                        .height = (custom_type ? line + 4 * scale : 16 * scale) + 2 * border,
+                        .fixed_width = true,
+                        .fixed_height = true,
+                        .align_x = CUI_ALIGN_CENTER,
+                        .align_y = CUI_ALIGN_CENTER,
+                        .background = options.outline ? theme->background : theme->muted_background,
+                        .border = theme->border,
+                        .border_width = border,
+                        .radius = theme->radius * .5f};
+    }
+    cui_begin_box(ui, id, box);
+    cui_interact(ui, id, CUI_ROLE_LABEL,
+                 options.accessible_name.length ? options.accessible_name : label, false, false, 0);
+    cui_set_tab_stop(ui, id, false);
+    cui_color color = literal || options.plain ? theme->text : theme->muted;
+    if (defaults.custom_color)
+        color = defaults.color;
+    bool submitted = true;
+    if (label.length) {
+        if (custom_paint)
+            submitted = cui_typography_text_painted(ui, label, type, *custom_paint);
+        else if (custom_type)
+            submitted = cui_typography_text(ui, label, type, color);
+        else
+            cui_text_with_line_height(ui, label, type.size, color, type.line_height);
+    }
+    cui_end_box(ui);
+    return submitted;
+}
+
+bool cui_kbd_styled(cui_context *ui, cui_id id, const cui_theme *theme, cui_kbd_stroke stroke,
+                    cui_kbd_options options, const cui_kbd_style *style) {
+    char text[CUI_KBD_TEXT_CAPACITY];
+    if (!kbd_ready(ui, id, theme) || options.accessible_name.length > CUI_KBD_NAME_MAX_BYTES ||
+        !cui_kbd_line_valid(options.accessible_name) ||
+        cui_kbd_format_stroke(stroke, options.mac_symbols, text, sizeof text) == SIZE_MAX)
+        return false;
+    return kbd_draw_label(ui, id, theme, cui_string(text), options, style, false);
+}
+
+bool cui_kbd_label_styled(cui_context *ui, cui_id id, const cui_theme *theme, cui_str label,
+                          const cui_kbd_style *style) {
+    if (!kbd_ready(ui, id, theme) || !cui_text_line_source_valid((cui_text_line_source){
+                                         .paragraph = label, .byte_end = label.length}))
+        return false;
+    return kbd_draw_label(ui, id, theme, label, (cui_kbd_options){0}, style, true);
+}
+
+bool cui_kbd_ex(cui_context *ui, cui_id id, const cui_theme *theme, cui_kbd_stroke stroke,
+                cui_kbd_options options) {
+    return cui_kbd_styled(ui, id, theme, stroke, options, NULL);
+}
