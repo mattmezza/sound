@@ -66,7 +66,8 @@ direct route and keeps the curve. Boosts add automatic headroom.
 ![Sound’s six-band equalizer shows a custom curve for the speakers](media/equalizer.png)
 
 EQ works on local mono and stereo devices with PipeWire and WirePlumber 0.5
-or later. It uses `pipewire`, `pw-cli`, and `pw-metadata`. Monitor sources,
+or later. It uses `pipewire`, `pw-cli`, `pw-metadata`, and PipeWire’s built-in
+filter-graph plugin. Monitor sources,
 surround layouts, and devices already built from linked virtual nodes are
 outside the EQ controls. The mixer itself also works on PulseAudio.
 [WirePlumber smart filters](https://pipewire.pages.freedesktop.org/wireplumber/policies/smart_filters.html)

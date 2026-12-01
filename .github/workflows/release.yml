@@ -49,7 +49,7 @@ jobs:
           ARCH: ${{ matrix.arch }}
         run: |
           docker run --rm -i -v "$PWD:/src:ro" alpine:3.24 sh -es "$ARCH" <<'SH'
-            apk add --no-cache pipewire pipewire-pulse pipewire-tools wireplumber dbus \
+            apk add --no-cache pipewire pipewire-pulse pipewire-tools pipewire-filter-graph-builtin wireplumber dbus \
               pulseaudio-utils xvfb xdotool xwd xprop python3 su-exec
             adduser -D soundcheck
             su-exec soundcheck env HOME=/home/soundcheck DISPLAY=:77 SOUND_TEST_BACKEND=pipewire \

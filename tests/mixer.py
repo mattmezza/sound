@@ -170,7 +170,9 @@ def has_link(env, source, target):
 
 
 def eq(env, direction, device, *args):
-    return command(BINARY, "eq", direction, device, *args, env=env).stdout
+    result = command(BINARY, "eq", direction, device, *args, env=env, check=False)
+    assert result.returncode == 0, (result.args, result.stderr)
+    return result.stdout
 
 
 def eq_status(env, direction, device):

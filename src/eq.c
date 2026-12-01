@@ -509,14 +509,17 @@ eq_apply(AudioKind kind, const AudioItem *item, const Eq *requested, bool keep_g
     if (current.id) {
         changed = true;
         ok = (!eq.enabled || set_controls(current, &eq)) && bypass(current, eq.enabled);
+        if (!ok) fail(error, "PipeWire could not update the equalizer");
     } else if (eq.enabled) {
         started = start_filter(staged, path, lock);
         ok = started > 0 && wait_filter(started, filter);
-        if (!ok) started = -1;
+        if (!ok) {
+            started = -1;
+            fail(error, "Could not start the PipeWire filter chain. Check the built-in filter-graph plugin");
+        }
     }
-    if (!ok) fail(error, "PipeWire could not apply the equalizer");
-    else if (rename(staged, path) < 0) ok = fail(error, "Could not save the equalizer settings");
-    else if (current.id && !eq.enabled) {
+    if (ok && rename(staged, path) < 0) ok = fail(error, "Could not save the equalizer settings");
+    if (ok && current.id && !eq.enabled) {
         int64_t deadline = monotonic_ms() + 500;
         while (find_node(filter).id && monotonic_ms() < deadline) pause_ms(30);
     }
