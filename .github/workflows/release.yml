@@ -42,7 +42,7 @@ jobs:
           ARCH: ${{ matrix.arch }}
         run: |
           sudo apt-get update
-          sudo apt-get install -y xvfb xauth xdotool x11-utils pulseaudio pulseaudio-utils
+          sudo apt-get install -y --no-install-recommends xvfb xauth xdotool x11-apps pulseaudio pulseaudio-utils
           xvfb-run -a -s '-screen 0 1280x900x24' python3 tests/mixer.py "dist/sound-linux-$ARCH"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
