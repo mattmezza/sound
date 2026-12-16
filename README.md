@@ -98,6 +98,12 @@ running, and each band’s frequency and gain.
 want to set explicitly. Use `--config FILE` to load a different file.
 The config directory can be managed with GNU Stow.
 
+The mixer follows the X11 session DPI by default. It uses XSETTINGS `Xft/DPI`
+when available, then Xresources `Xft.dpi`, with 96 DPI as the default. Changes
+resize the mixer and its controls while it is open. Set `[ui] scale` to an
+explicit factor such as `2.0` to override the session DPI, or use `auto` to
+follow it again.
+
 The theme starts with built-in defaults, then reads global Xresources,
 `mwm.*`, and `sound.*`. Explicit INI settings take precedence. Set resources
 such as `sound.accent`, `sound.cornerRadius`, and `sound.font` to customize

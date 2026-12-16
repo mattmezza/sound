@@ -4,6 +4,7 @@
 #include "audio.h"
 
 enum Color { BACKGROUND, PANEL, FOREGROUND, MUTED, BORDER, ACCENT, ON_ACCENT, SIGNAL, WARNING, COLOR_COUNT };
+enum { MIN_WINDOW_WIDTH = 510, MIN_WINDOW_HEIGHT = 340 };
 
 typedef struct {
     int width, height, radius, font_size, max_volume, volume_step;

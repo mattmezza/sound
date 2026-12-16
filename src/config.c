@@ -69,16 +69,17 @@ static bool
 settings(Config *c, const char *section, const char *key, const char *text)
 {
     if (!strcmp(section, "ui")) {
-        if (!strcmp(key, "width")) return number(text, &c->width, 510, 2400);
-        if (!strcmp(key, "height")) return number(text, &c->height, 340, 1600);
+        if (!strcmp(key, "width")) return number(text, &c->width, MIN_WINDOW_WIDTH, 2400);
+        if (!strcmp(key, "height")) return number(text, &c->height, MIN_WINDOW_HEIGHT, 1600);
         if (!strcmp(key, "corner_radius")) return number(text, &c->radius, 0, 24);
         if (!strcmp(key, "font_size")) return number(text, &c->font_size, 11, 24);
         if (!strcmp(key, "start_tab")) return config_tab(text, &c->tab);
         if (!strcmp(key, "animations")) return boolean(text, &c->animations);
         if (!strcmp(key, "scale")) {
+            if (!strcmp(text, "auto")) { c->scale = 0; return true; }
             char *end;
             float scale = strtof(text, &end);
-            if (*end || !isfinite(scale) || scale < 0.75f || scale > 2.5f) return false;
+            if (*end || !isfinite(scale) || scale < 0.75f || scale > 8) return false;
             c->scale = scale;
             return true;
         }
@@ -115,7 +116,7 @@ settings(Config *c, const char *section, const char *key, const char *text)
 bool
 config_read(Config *config, const char *path)
 {
-    *config = (Config){.width = 720, .height = 560, .radius = -1, .font_size = 14, .scale = 1,
+    *config = (Config){.width = 720, .height = 560, .radius = -1, .font_size = 14,
         .max_volume = 100, .volume_step = 5, .animations = true, .meters = true, .picker = "launch"};
     for (int i = 0; i < COLOR_COUNT; i++) config->colors[i] = -1;
     char fallback[4096];

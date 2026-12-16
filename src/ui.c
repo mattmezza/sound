@@ -21,7 +21,7 @@ rgb(unsigned color)
 static float
 px(const View *view, float value)
 {
-    return view->config->scale * value;
+    return view->scale * value;
 }
 
 static cui_color
@@ -60,7 +60,7 @@ view_theme(View *view, const unsigned colors[COLOR_COUNT], int radius)
 void
 view_init(View *view, const Config *config, Audio *audio, cui_context *context, AudioKind tab)
 {
-    *view = (View){.ui = context, .config = config, .audio = audio, .tab = tab,
+    *view = (View){.ui = context, .config = config, .audio = audio, .tab = tab, .scale = 1,
         .selection = PA_INVALID_INDEX, .testing = PA_INVALID_INDEX,
         .monitors = config->show_monitors, .virtual_devices = config->show_virtual, .unavailable = config->show_unavailable};
     view_theme(view, color_defaults, config->radius < 0 ? 6 : config->radius);
@@ -827,7 +827,7 @@ header(View *view, float width, float dt)
     tabs_theme.border.a = 0;
     if (cui_tabs(view->ui, id(view, "tabs"), &tabs_theme, tabs, AUDIO_KIND_COUNT, &selected,
         (cui_tabs_options){.variant = CUI_TAB_UNDERLINE, .size = CUI_TAB_MEDIUM,
-            .height = px(view, 36), .density = view->config->scale,
+            .height = px(view, 36), .density = view->scale,
             .max_width = width / AUDIO_KIND_COUNT, .animation = &view->tabs_animation, .dt = dt,
             .reduced_motion = !view->config->animations}, NULL, NULL)) {
         for (AudioKind i = PLAYBACK; i < AUDIO_KIND_COUNT; i++)

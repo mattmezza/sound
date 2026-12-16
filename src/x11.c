@@ -18,17 +18,19 @@ extern const unsigned char geist_mono_start[], geist_mono_end[];
 
 typedef struct {
     Display *display;
-    int screen, width, height;
-    Window root, window;
-    Atom wm_delete;
+    int screen, width, height, screen_width, screen_height;
+    Window root, resource_root, window, settings_window;
+    Atom wm_delete, manager, settings_selection, settings_property;
     GC gc;
     XImage *image;
     cui_software *renderer;
     cui_font *font, *medium, *mono;
     cui_context *context;
     View view;
-    bool closed, dirty, exposed, rendered;
+    bool closed, dirty, exposed, rendered, resources_changed;
 } X11;
+
+enum { DEFAULT_DPI = 96, MAX_WINDOW_SIZE = 8192 };
 
 typedef struct {
     long colors[3][COLOR_COUNT];
@@ -43,6 +45,105 @@ static const char *const global_colors[COLOR_COUNT] = {
 static const char *const mwm_colors[COLOR_COUNT] = {
     "normbg", "statusbg", "normfg", NULL, "normborder", "selbg", "selfg", "traysuccess", "systemwarn"
 };
+
+static uint32_t
+settings_uint(const unsigned char *data, unsigned bytes, bool little_endian)
+{
+    uint32_t value = 0;
+    for (unsigned i = 0; i < bytes; i++)
+        value = (value << 8) | data[little_endian ? bytes - 1 - i : i];
+    return value;
+}
+
+static double
+parse_settings_dpi(const unsigned char *data, size_t size)
+{
+    if (size < 12 || (data[0] != LSBFirst && data[0] != MSBFirst)) return 0;
+    bool little_endian = data[0] == LSBFirst;
+    uint32_t count = settings_uint(data + 8, 4, little_endian);
+    const unsigned char *end = data + size;
+    data += 12;
+    for (uint32_t i = 0; i < count; i++) {
+        if (end - data < 8) return 0;
+        unsigned type = data[0];
+        size_t name_size = settings_uint(data + 2, 2, little_endian);
+        /* The padded name is followed by a four-byte change serial. */
+        size_t header_size = 8 + ((name_size + 3) & ~(size_t)3);
+        if ((size_t)(end - data) < header_size) return 0;
+        bool is_dpi = type == 0 && name_size == sizeof("Xft/DPI") - 1 &&
+            memcmp(data + 4, "Xft/DPI", name_size) == 0;
+        data += header_size;
+        size_t value_size;
+        switch (type) {
+        case 0:
+            if (end - data < 4) return 0;
+            if (is_dpi) return settings_uint(data, 4, little_endian) / 1024.0;
+            value_size = 4;
+            break;
+        case 1:
+            if (end - data < 4) return 0;
+            value_size = settings_uint(data, 4, little_endian);
+            data += 4;
+            if (value_size > (size_t)(end - data)) return 0;
+            value_size = (value_size + 3) & ~(size_t)3;
+            break;
+        case 2: value_size = 8; break;
+        default: return 0;
+        }
+        if (value_size > (size_t)(end - data)) return 0;
+        data += value_size;
+    }
+    return 0;
+}
+
+static double
+settings_dpi(X11 *x)
+{
+    Atom type;
+    int format, status = BadWindow;
+    unsigned long count, remaining;
+    unsigned char *data = NULL;
+    /* Keep the selection owner alive while subscribing and reading its property. */
+    XGrabServer(x->display);
+    Window owner = XGetSelectionOwner(x->display, x->settings_selection);
+    if (owner != None) {
+        if (owner != x->settings_window)
+            XSelectInput(x->display, owner, StructureNotifyMask | PropertyChangeMask);
+        status = XGetWindowProperty(x->display, owner, x->settings_property, 0, 65536, False,
+            x->settings_property, &type, &format, &count, &remaining, &data);
+    }
+    x->settings_window = owner;
+    XUngrabServer(x->display);
+    XFlush(x->display);
+    double dpi = 0;
+    if (status == Success && type == x->settings_property && format == 8 && !remaining && data)
+        dpi = parse_settings_dpi(data, count);
+    if (data) XFree(data);
+    return dpi;
+}
+
+static bool
+valid_dpi(double dpi)
+{
+    return dpi >= 48 && dpi <= 768;
+}
+
+static float
+session_scale(X11 *x, XrmDatabase database)
+{
+    double dpi = settings_dpi(x);
+    if (!valid_dpi(dpi) && database) {
+        char *type;
+        XrmValue value;
+        if (XrmGetResource(database, "Xft.dpi", "Xft.Dpi", &type, &value) && !strcmp(type, "String")) {
+            char *end;
+            dpi = strtod(value.addr, &end);
+            end += strspn(end, " \t\r\n");
+            if (*end) dpi = 0;
+        }
+    }
+    return valid_dpi(dpi) ? (float)(dpi / DEFAULT_DPI) : 1;
+}
 
 static Bool
 resource(XrmDatabase *database, XrmBindingList bindings, XrmQuarkList quarks, XrmRepresentation *type,
@@ -93,18 +194,22 @@ load_resources(X11 *x, const Config *config, char font[1024], char mono[1024])
     int format;
     unsigned long count, remaining;
     unsigned char *data = NULL;
-    if (XGetWindowProperty(x->display, x->root, XA_RESOURCE_MANAGER, 0, 262144, False,
+    XrmDatabase database = NULL;
+    if (XGetWindowProperty(x->display, x->resource_root, XA_RESOURCE_MANAGER, 0, 262144, False,
         XA_STRING, &type, &format, &count, &remaining, &data) == Success &&
         data && format == 8 && type == XA_STRING && !remaining) {
-        XrmDatabase database = XrmGetStringDatabase((char *)data);
+        database = XrmGetStringDatabase((char *)data);
         XrmName names[] = {NULLQUARK};
         XrmClass classes[] = {NULLQUARK};
-        if (database) {
+        if (database)
             XrmEnumerateDatabase(database, names, classes, XrmEnumAllLevels, resource, (XPointer)&resources);
-            XrmDestroyDatabase(database);
-        }
     }
     if (data) XFree(data);
+    float scale = config->scale > 0 ? config->scale : session_scale(x, database);
+    if (database) XrmDestroyDatabase(database);
+    /* Fit the minimum logical layout on the screen even at high DPI. */
+    x->view.scale = fminf(scale, fminf((float)x->screen_width / MIN_WINDOW_WIDTH,
+        (float)x->screen_height / MIN_WINDOW_HEIGHT));
     unsigned colors[COLOR_COUNT];
     for (int i = 0; i < COLOR_COUNT; i++) {
         colors[i] = color_defaults[i];
@@ -148,7 +253,7 @@ open_font(const char *path, const unsigned char *start, const unsigned char *end
 static bool
 resize(X11 *x)
 {
-    if (x->width < 1 || x->height < 1 || x->width > 8192 || x->height > 8192) return false;
+    if (x->width < 1 || x->height < 1 || x->width > MAX_WINDOW_SIZE || x->height > MAX_WINDOW_SIZE) return false;
     if (x->image && x->image->width == x->width && x->image->height == x->height) return true;
     XImage *image = XCreateImage(x->display, DefaultVisual(x->display, x->screen),
         (unsigned)DefaultDepth(x->display, x->screen), ZPixmap, 0, NULL,
@@ -256,28 +361,40 @@ button_event(X11 *x, XButtonEvent event, bool down)
 }
 
 static void
-handle(X11 *x, XEvent event, const Config *config)
+handle(X11 *x, XEvent event)
 {
     switch (event.type) {
     case Expose: x->exposed = true; break;
     case ConfigureNotify:
-        if (x->width != event.xconfigure.width || x->height != event.xconfigure.height) {
+        if (event.xconfigure.window == x->root) {
+            x->screen_width = event.xconfigure.width;
+            x->screen_height = event.xconfigure.height;
+            x->resources_changed = true;
+        } else if (event.xconfigure.window == x->window &&
+            (x->width != event.xconfigure.width || x->height != event.xconfigure.height)) {
             x->width = event.xconfigure.width;
             x->height = event.xconfigure.height;
             x->dirty = true;
         }
         break;
     case PropertyNotify:
-        if (event.xproperty.window == x->root && event.xproperty.atom == XA_RESOURCE_MANAGER) {
-            load_resources(x, config, NULL, NULL);
-            x->dirty = true;
-        }
+        if ((event.xproperty.window == x->resource_root && event.xproperty.atom == XA_RESOURCE_MANAGER) ||
+            (event.xproperty.window == x->settings_window && event.xproperty.atom == x->settings_property))
+            x->resources_changed = true;
         break;
     case ClientMessage:
-        if ((Atom)event.xclient.data.l[0] == x->wm_delete) x->closed = true;
+        if (event.xclient.window == x->window && (Atom)event.xclient.data.l[0] == x->wm_delete)
+            x->closed = true;
+        if (event.xclient.window == x->root && event.xclient.message_type == x->manager &&
+            event.xclient.format == 32 && (Atom)event.xclient.data.l[1] == x->settings_selection)
+            x->resources_changed = true;
         break;
     case DestroyNotify:
         if (event.xdestroywindow.window == x->window) { x->closed = true; x->window = 0; }
+        if (event.xdestroywindow.window == x->settings_window) {
+            x->settings_window = None;
+            x->resources_changed = true;
+        }
         break;
     case KeyPress: case KeyRelease: {
         cui_key key = keycode(XLookupKeysym(&event.xkey, 0));
@@ -307,16 +424,58 @@ handle(X11 *x, XEvent event, const Config *config)
     }
 }
 
+static int
+window_dimension(float pixels, int screen_dimension)
+{
+    return (int)lroundf(fmaxf(1, fminf(pixels, fminf(screen_dimension, MAX_WINDOW_SIZE))));
+}
+
+static void
+window_hints(X11 *x)
+{
+    XSizeHints hints = {.flags = PMinSize,
+        .min_width = window_dimension(MIN_WINDOW_WIDTH * x->view.scale, x->screen_width),
+        .min_height = window_dimension(MIN_WINDOW_HEIGHT * x->view.scale, x->screen_height)};
+    XSetWMNormalHints(x->display, x->window, &hints);
+}
+
+static void
+refresh_resources(X11 *x, const Config *config)
+{
+    float previous = x->view.scale;
+    load_resources(x, config, NULL, NULL);
+    x->resources_changed = false;
+    x->dirty = true;
+    if (x->view.scale == previous) return;
+
+    float ratio = x->view.scale / previous;
+    for (int i = 0; i < AUDIO_KIND_COUNT; i++) x->view.scroll[i].y *= ratio;
+    x->view.detail_scroll.y *= ratio;
+    x->view.tabs_animation = (cui_tab_animation){0};
+    cui_queue_event(x->context, (cui_event){.type = CUI_EVENT_CANCEL});
+    window_hints(x);
+    int width = window_dimension(fmaxf(x->width * ratio, MIN_WINDOW_WIDTH * x->view.scale), x->screen_width);
+    int height = window_dimension(fmaxf(x->height * ratio, MIN_WINDOW_HEIGHT * x->view.scale), x->screen_height);
+    int left, top;
+    Window child;
+    if (XTranslateCoordinates(x->display, x->window, x->root, 0, 0, &left, &top, &child)) {
+        int x_pos = (int)fmaxf(0, fminf(left, x->screen_width - width));
+        int y_pos = (int)fmaxf(0, fminf(top, x->screen_height - height));
+        if (left != x_pos || top != y_pos) {
+            XMoveResizeWindow(x->display, x->window, x_pos, y_pos, (unsigned)width, (unsigned)height);
+            return;
+        }
+    }
+    XResizeWindow(x->display, x->window, (unsigned)width, (unsigned)height);
+}
+
 static bool
 open_window(X11 *x, const Config *config)
 {
-    x->screen = DefaultScreen(x->display);
-    x->root = RootWindow(x->display, x->screen);
-    x->width = (int)fminf(config->width * config->scale, DisplayWidth(x->display, x->screen));
-    x->height = (int)fminf(config->height * config->scale, DisplayHeight(x->display, x->screen));
-    XSelectInput(x->display, x->root, PropertyChangeMask);
-    int left = (DisplayWidth(x->display, x->screen) - x->width) / 2;
-    int top = (DisplayHeight(x->display, x->screen) - x->height) / 2;
+    x->width = window_dimension(config->width * x->view.scale, x->screen_width);
+    x->height = window_dimension(config->height * x->view.scale, x->screen_height);
+    int left = (x->screen_width - x->width) / 2;
+    int top = (x->screen_height - x->height) / 2;
     x->window = XCreateSimpleWindow(x->display, x->root, left, top, (unsigned)x->width,
         (unsigned)x->height, 0, 0, 0x101014);
     XSelectInput(x->display, x->window, StructureNotifyMask | ExposureMask | KeyPressMask |
@@ -332,9 +491,7 @@ open_window(X11 *x, const Config *config)
     Atom dialog = XInternAtom(x->display, "_NET_WM_WINDOW_TYPE_DIALOG", False);
     XChangeProperty(x->display, x->window, type, XA_ATOM, 32, PropModeReplace,
         (const unsigned char *)&dialog, 1);
-    XSizeHints hints = {.flags = PMinSize, .min_width = (int)fminf(510 * config->scale, x->width),
-        .min_height = (int)fminf(340 * config->scale, x->height)};
-    XSetWMNormalHints(x->display, x->window, &hints);
+    window_hints(x);
     x->wm_delete = XInternAtom(x->display, "WM_DELETE_WINDOW", False);
     XSetWMProtocols(x->display, x->window, &x->wm_delete, 1);
     x->gc = XCreateGC(x->display, x->window, 0, NULL);
@@ -352,9 +509,10 @@ run(X11 *x, const Config *config, Audio *audio)
         while (XPending(x->display)) {
             XEvent event;
             XNextEvent(x->display, &event);
-            handle(x, event, config);
+            handle(x, event);
         }
         if (x->closed) break;
+        if (x->resources_changed) refresh_resources(x, config);
         int64_t now = monotonic_ms();
         bool offline = audio_state(audio) == AUDIO_OFFLINE;
         if (!offline) retry = now + 1500;
@@ -404,6 +562,18 @@ mixer(const Config *config, AudioKind tab)
     XrmInitialize();
     x.screen = DefaultScreen(x.display);
     x.root = RootWindow(x.display, x.screen);
+    x.resource_root = RootWindow(x.display, 0);
+    x.screen_width = DisplayWidth(x.display, x.screen);
+    x.screen_height = DisplayHeight(x.display, x.screen);
+    XSelectInput(x.display, x.root, PropertyChangeMask | StructureNotifyMask);
+    if (x.resource_root != x.root) XSelectInput(x.display, x.resource_root, PropertyChangeMask);
+    if (!config->scale) {
+        char selection[32];
+        snprintf(selection, sizeof(selection), "_XSETTINGS_S%d", x.screen);
+        x.manager = XInternAtom(x.display, "MANAGER", False);
+        x.settings_selection = XInternAtom(x.display, selection, False);
+        x.settings_property = XInternAtom(x.display, "_XSETTINGS_SETTINGS", False);
+    }
     Audio *audio = audio_open();
     int status = 1;
     char font[1024] = "", mono[1024] = "";

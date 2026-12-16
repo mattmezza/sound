@@ -13,6 +13,7 @@ typedef struct {
     Audio *audio;
     cui_context *ui;
     cui_theme theme;
+    float scale;
     cui_color signal;
     cui_scroll_state scroll[AUDIO_KIND_COUNT], detail_scroll;
     cui_tab_animation tabs_animation;
