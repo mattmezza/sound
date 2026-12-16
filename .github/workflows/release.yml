@@ -43,7 +43,7 @@ jobs:
           ARCH: ${{ matrix.arch }}
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends xvfb xauth xdotool x11-apps x11-utils pulseaudio pulseaudio-utils
+          sudo apt-get install -y --no-install-recommends xvfb xauth xdotool x11-apps x11-utils xsettingsd pulseaudio pulseaudio-utils
           xvfb-run -a -s '-screen 0 1280x900x24 -noreset' python3 tests/mixer.py "dist/sound-linux-$ARCH"
       - name: Test EQ in a private PipeWire session
         env:
@@ -51,7 +51,7 @@ jobs:
         run: |
           docker run --rm -i -v "$PWD:/src:ro" alpine:3.24 sh -es "$ARCH" <<'SH'
             apk add --no-cache pipewire pipewire-pulse pipewire-tools pipewire-filter-graph \
-              pipewire-filter-graph-builtin wireplumber dbus pulseaudio-utils xvfb xdotool xwd xprop python3 su-exec
+              pipewire-filter-graph-builtin wireplumber dbus pulseaudio-utils xvfb xdotool xwd xprop xsettingsd python3 su-exec
             adduser -D soundcheck
             install -d -m 1777 /tmp/.X11-unix
             su-exec soundcheck env HOME=/home/soundcheck DISPLAY=:77 SOUND_TEST_BACKEND=pipewire \

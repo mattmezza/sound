@@ -151,7 +151,7 @@ Device selection and quick actions stay in the palette with Launch's
 
 ## Build and release
 
-`make check` uses Xvfb, xdotool, xwd, xprop, Python 3, and a private audio session.
+`make check` uses Xvfb, xdotool, xwd, xprop, xsettingsd, Python 3, and a private audio session.
 Install native PulseAudio or the PipeWire and WirePlumber tools, plus
 `pactl`, `paplay`, and `parec`. With both servers installed, set
 `SOUND_TEST_BACKEND=pipewire` to exercise EQ with virtual devices and

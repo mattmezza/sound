@@ -152,6 +152,75 @@ def snapshot(window, target, env):
     return data
 
 
+def dpi_test(root, audio_env):
+    env = audio_env.copy()
+    config = root / "dpi.ini"
+    settings = root / "xsettingsd.conf"
+    mixer_log = root / "dpi-mixer.log"
+    config.write_text("[ui]\nscale = auto\nanimations = false\n[audio]\nshow_virtual = true\nmeters = false\n")
+
+    def resource_dpi(dpi):
+        command("xprop", "-root", "-f", "RESOURCE_MANAGER", "8s", "-set", "RESOURCE_MANAGER",
+                f"Xft.dpi: {dpi}", env=env)
+
+    def geometry(window, ui, width, height):
+        def matches():
+            assert ui.poll() is None, mixer_log.read_text()
+            result = command("xdotool", "getwindowgeometry", "--shell", window, env=env).stdout
+            return f"WIDTH={width}\n" in result and f"HEIGHT={height}\n" in result
+
+        await_result(matches, f"DPI-scaled {width}×{height} window")
+
+    def close(window, ui):
+        command("xdotool", "windowfocus", window, "key", "ctrl+w", env=env)
+        assert ui.wait(4) == 0, mixer_log.read_text()
+
+    with process(["Xvfb", "-displayfd", "1", "-screen", "0", "7680x4320x24", "-nolisten", "tcp", "-noreset"],
+                 env, root / "dpi-xvfb.log", stdout=subprocess.PIPE, text=True) as display:
+        ready, _, _ = select.select([display.stdout], [], [], 4)
+        assert ready, "8K Xvfb did not start"
+        number = display.stdout.readline().strip()
+        assert number.isdecimal(), (root / "dpi-xvfb.log").read_text()
+        env["DISPLAY"] = f":{number}"
+
+        args = [BINARY, "--config", config, "--tab", "output"]
+        resource_dpi(120)
+        with process(args, env, mixer_log) as ui:
+            window = await_result(lambda: select_window(env), "mixer on the 8K display")
+            geometry(window, ui, 900, 700)
+            resource_dpi(192)
+            geometry(window, ui, 1440, 1120)
+
+            settings.write_text(f"Xft/DPI {384 * 1024}\n")
+            with process(["xsettingsd", "-c", settings], env, root / "xsettingsd.log") as manager:
+                geometry(window, ui, 2880, 2240)
+                hints = command("xprop", "-id", window, "WM_NORMAL_HINTS", env=env).stdout
+                assert "2040 by 1360" in hints, hints
+                command(BINARY, "output", "@default", "volume", 70, env=env)
+
+                def scaled_volume():
+                    click(window, 250 * 4, 244 * 4, env)
+                    value = find(read_status(env), "output", "sound_speakers")["volume_percent"]
+                    return 36 <= value <= 47
+
+                await_result(scaled_volume, "volume change using the 400% slider")
+                settings.write_text(f"Xft/DPI {144 * 1024}\n")
+                manager.send_signal(signal.SIGHUP)
+                geometry(window, ui, 1080, 840)
+
+            geometry(window, ui, 1440, 1120)
+            resource_dpi("invalid")
+            geometry(window, ui, 720, 560)
+            close(window, ui)
+
+        config.write_text("[ui]\nscale = 1.0\n")
+        resource_dpi(384)
+        with process(args, env, mixer_log) as ui:
+            window = await_result(lambda: select_window(env), "mixer with a fixed scale")
+            geometry(window, ui, 720, 560)
+            close(window, ui)
+
+
 def graph(env):
     objects = json.loads(command("pw-dump", env=env).stdout)
     nodes = {
@@ -496,6 +565,7 @@ def main():
             assert ui.wait(4) == 0, (root / "mixer.log").read_text()
 
         assert playback.poll() is None, (root / "playback.log").read_text()
+        dpi_test(root, env)
         if os.environ.get("SOUND_TEST_LAUNCH"):
             launch_test(env, root, os.environ["SOUND_TEST_LAUNCH"])
         if backend:
